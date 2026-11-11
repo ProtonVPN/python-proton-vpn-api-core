@@ -33,6 +33,7 @@ from proton.vpn.core.refresher.telemetry_publisher import (
     TELEMETRY_QUEUE_CAP, TelemetryPublisher,
 )
 from proton.vpn.core.refresher.vpn_data_refresher import VPNDataRefresher
+from proton.vpn.core.recents import RecentConnection, Recents, RecentsPersistence
 from proton.vpn.core.settings import Settings, SettingsPersistence
 from proton.vpn.core.session_holder import SessionHolder, ClientTypeMetadata
 from proton.vpn.session.dataclasses import LoginResult, BugReportForm, NPSSurveyResponse
@@ -85,6 +86,7 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
             locale=locale
         )
         self._settings_persistence = SettingsPersistence()
+        self._recents_persistence = RecentsPersistence()
         self._vpn_connector = None
         self._usage_reporting = UsageReporting(
             client_type_metadata=client_type_metadata)
@@ -185,6 +187,17 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         await self._vpn_connector.apply_settings(settings)
         self._usage_reporting.enabled = settings.anonymous_crash_reports
         self._telemetry_events.enable(settings.telemetry)
+
+    async def load_recents(self) -> Recents:
+        """Returns the user's recent connections, most recent first."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._recents_persistence.get)
+
+    async def add_recent(self, recent: RecentConnection) -> Recents:
+        """Adds a connection the user successfully established to the recent
+        connections, saves them to disk and returns them."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._recents_persistence.add, recent)
 
     def _update_default_settings(self):
         # Default to free user settings if the session is not loaded yet.
@@ -376,6 +389,7 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         await self._session_holder.session.logout()
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(executor=None, func=self._settings_persistence.delete)
+        await loop.run_in_executor(executor=None, func=self._recents_persistence.delete)
         vpn_connector = await self.get_vpn_connector()
         await vpn_connector.disconnect()
 
