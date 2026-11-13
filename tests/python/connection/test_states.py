@@ -392,17 +392,38 @@ async def test_connected_run_tasks(kill_switch_setting):
 
 
 @pytest.mark.asyncio
-async def test_disconnecting_run_tasks_stops_connection():
-    """The only task be run while on the disconnecting state is to stop the connection."""
-    connection = Mock()
-    connection.stop = AsyncMock(return_value=None)
-    disconnecting = states.Disconnecting(states.StateContext(connection=connection))
+async def test_disconnecting_run_tasks_only_stops_connection_when_reconnection_is_not_requested():
+    """On a regular disconnection, the kill switch is handled by the Disconnected state."""
+    context = AsyncMock()
+    context.reconnection = None
+    disconnecting = states.Disconnecting(context=context)
 
     await disconnecting.run_tasks()
 
-    connection_calls = connection.method_calls
-    assert len(connection_calls) == 1
-    connection.stop.assert_called_once()
+    assert context.method_calls == [call.connection.stop()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kill_switch_setting, expected_permanent", [
+    (KillSwitchSetting.PERMANENT, True),
+    (KillSwitchSetting.ON, False),
+    (KillSwitchSetting.OFF, False),
+])
+async def test_disconnecting_run_tasks_enables_kill_switch_before_stopping_connection_on_reconnection(
+        kill_switch_setting, expected_permanent
+):
+    """The KS is enabled before stopping the connection, regardless of the KS setting."""
+    context = AsyncMock()
+    context.reconnection = Mock()
+    context.kill_switch_setting = kill_switch_setting
+    disconnecting = states.Disconnecting(context=context)
+
+    await disconnecting.run_tasks()
+
+    assert context.method_calls == [
+        call.kill_switch.enable(permanent=expected_permanent),
+        call.connection.stop()
+    ]
 
 
 @pytest.mark.asyncio

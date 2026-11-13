@@ -178,9 +178,9 @@ class Disconnected(State):
             await self.context.connection.remove_persistence()
 
         if self.context.reconnection:
-            # The Kill switch is enabled to avoid leaks when switching servers, even when
-            # the kill switch setting is off. permanent is passed because letting it
-            # default would turn permanent mode off for the length of the switch.
+            # Normally already enabled by Disconnecting. This covers reconnections requested
+            # after Disconnecting started (i.e. the user disconnected first).
+            # permanent is passed so permanent mode isn't turned off for the length of the switch.
             await self.context.kill_switch.enable(
                 permanent=self.context.kill_switch_setting == KillSwitchSetting.PERMANENT
             )
@@ -364,6 +364,13 @@ class Disconnecting(State):
         return self
 
     async def run_tasks(self):
+        if self.context.reconnection:
+            # Enable the KS before stopping the current connection to avoid leaks while
+            # switching servers. Traffic through the current VPN interface is still allowed.
+            await self.context.kill_switch.enable(
+                permanent=self.context.kill_switch_setting == KillSwitchSetting.PERMANENT
+            )
+
         await self.context.connection.stop()
 
 
