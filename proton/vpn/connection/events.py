@@ -67,11 +67,6 @@ class Event:
 
         self.context = context or EventContext(connection=None)
 
-    def check_for_errors(self):
-        """Raises an exception if there is one."""
-        if self.context.error:
-            raise self.context.error
-
 
 class Initialized(Event):
     """Event that leads to the initial state."""
@@ -99,7 +94,11 @@ class Disconnected(Event):
 
 
 class Error(Event):
-    """Parent class for events signaling VPN disconnection."""
+    """
+    Parent class for error events: errors reported by the VPN connection (e.g. it dropped, timed
+    out or was rejected), and failures of our own state tasks (StateTaskFailed). They don't all
+    mean the VPN connection is down: it may still be up.
+    """
 
 
 class DeviceDisconnected(Error):
@@ -140,8 +139,34 @@ class TunnelSetupFailed(Error):
 
 
 class UnexpectedError(Error):
-    """Signals that an unexpected error occurred."""
+    """
+    Signals an error reported by the VPN backend or the local agent that doesn't map
+    to a more specific error event.
+
+    Errors raised by our own state tasks are signaled with StateTaskFailed instead.
+    """
     type = StateMachineEventEnum.UNEXPECTED_ERROR
+
+
+class StateTaskFailed(Error):
+    """
+    Signals that one of our own state tasks raised an exception (e.g. enabling the
+    kill switch or stopping the connection), as opposed to UnexpectedError, which
+    is reported by the VPN backend or the local agent. The original exception is
+    carried in the event context.
+
+    Unlike error events coming from the VPN backend, it doesn't imply that the VPN
+    connection is down: its state is unknown.
+    """
+    type = StateMachineEventEnum.STATE_TASK_FAILED
+
+
+class KillSwitchPermissionDenied(StateTaskFailed):
+    """
+    Signals that a state task failed because the kill switch is owned by another
+    user. The original KillSwitchPermissionError is carried in the event context.
+    """
+    type = StateMachineEventEnum.KILL_SWITCH_PERMISSION_DENIED
 
 
 class TwoFARequired(Error):
@@ -149,9 +174,15 @@ class TwoFARequired(Error):
     type = StateMachineEventEnum.TWOFA_REQUIRED
 
 
-_event_types = [
-    event_type for event_type in Event.__subclasses__()
-    if event_type is not Error  # As error is an abstract class.
-]
-_event_types.extend(Error.__subclasses__())
-EVENT_TYPES = tuple(_event_types)
+def _all_subclasses(cls):
+    for subclass in cls.__subclasses__():
+        yield subclass
+        yield from _all_subclasses(subclass)
+
+
+# All concrete event types, including nested ones (e.g. KillSwitchPermissionDenied).
+# Abstract ones like Error don't define a type.
+EVENT_TYPES = tuple(
+    event_type for event_type in _all_subclasses(Event)
+    if event_type.type is not None
+)

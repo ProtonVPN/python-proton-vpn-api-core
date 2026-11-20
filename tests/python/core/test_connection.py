@@ -27,10 +27,16 @@ from proton.vpn.session.feature_flags_fetcher import (
     PROTUN_DEFAULT_FOR_FREE_FLAG
 )
 from proton.vpn.connection import events, exceptions, states
+from proton.vpn.connection.enum import KillSwitchSetting
+from proton.vpn.connection import VPNConnection
+from proton.vpn.connection.persistence import ConnectionPersistence, ConnectionParameters
+from proton.vpn.core.settings.split_tunneling import SplitTunneling as SplitTunnelingSetting
+from proton.vpn.killswitch.interface.exceptions import KillSwitchPermissionError
 from proton.vpn.connection.publisher import Publisher
-from unittest.mock import Mock, AsyncMock
+from unittest.mock import Mock, AsyncMock, call
 import pytest
 import asyncio
+import dataclasses
 
 from tests.python.connection.test_vpnconnection import DummyVPNConnection
 
@@ -144,23 +150,321 @@ async def test__on_connection_event_reports_feature_syntax_errors_but_no_other_f
     else:
         raise ValueError(f"Unexpected test parameter: {error}")
 
+
 @pytest.mark.asyncio
-async def test__on_connection_event_reports_unexpected_exceptions_and_bubbles_them_up():
+async def test__on_connection_event_reports_unexpected_errors_and_transitions_to_error_state():
+    connection = Mock()
+    connection.add_persistence = AsyncMock()
     vpn_connector_wrapper = VPNConnector(
         session_holder=None,
         settings_persistence=None,
         usage_reporting=Mock(),
         registry=Registry(),
-        state=states.Connected(),
+        state=states.Connected(states.StateContext(connection=connection)),
     )
 
-    event = events.Disconnected()
-    event.context.error = Exception("Unexpected error")
+    error = Exception("Unexpected error")
+    event = events.UnexpectedError(events.EventContext(connection=connection, error=error))
 
-    with pytest.raises(Exception):
-        await vpn_connector_wrapper._on_connection_event(event)
+    await vpn_connector_wrapper._on_connection_event(event)
 
-    vpn_connector_wrapper._usage_reporting.report_error.assert_called_once_with(event.context.error)
+    vpn_connector_wrapper._usage_reporting.report_error.assert_called_once_with(error)
+    assert isinstance(vpn_connector_wrapper.current_state, states.Error)
+    assert vpn_connector_wrapper.current_state.context.event is event
+
+
+@pytest.fixture(autouse=True)
+def _restore_state_context_class_variables():
+    """
+    The connector configures the kill switch and split tunneling as StateContext class
+    variables. They're restored after each test so that they don't leak into other tests.
+    """
+    # Annotated attributes that aren't dataclass fields are the ClassVar ones.
+    field_names = {field.name for field in dataclasses.fields(states.StateContext)}
+    class_variable_names = set(states.StateContext.__annotations__) - field_names
+    saved = {name: getattr(states.StateContext, name) for name in class_variable_names}
+    yield
+    for name, value in saved.items():
+        setattr(states.StateContext, name, value)
+
+
+def _restored_connection_type(initial_state_type):
+    """
+    Returns a VPN connection type that, when restored from the persisted connection,
+    starts in the given state.
+    """
+    class RestoredConnection(VPNConnection):
+        """VPN connection restored at startup, with its own persistence faked."""
+        backend = "dummy"
+        protocol = "restored-protocol"
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, connection_persistence=Mock(ConnectionPersistence), **kwargs)
+            self.start_calls = 0
+            self.stop_calls = 0
+
+        def _initialize_persisted_connection(self, connection_id: str) -> states.State:
+            return initial_state_type(states.StateContext(connection=self))
+
+        async def start(self):
+            self.start_calls += 1
+
+        async def stop(self):
+            self.stop_calls += 1
+
+        @classmethod
+        def validate(cls) -> bool:
+            return True
+
+        @classmethod
+        def get_priority(cls) -> int:
+            return 100
+
+        @classmethod
+        def get_key(cls) -> str:
+            return cls.protocol
+
+        @classmethod
+        def get_protocol_group(cls) -> str:
+            return "dummy"
+
+    return RestoredConnection
+
+
+def _connector(
+        kill_switch,
+        restored_connection_type=None,
+        kill_switch_setting=KillSwitchSetting.ON,
+) -> VPNConnector:
+    """
+    Returns a connector built with fakes, so that initialize_state runs for real: it
+    restores a connection of the given type if any (otherwise it starts in Disconnected).
+    """
+    session_holder = Mock()
+    session_holder.user_tier = 1
+    session_holder.session.logged_in = True
+    session_holder.session.feature_flags.get.return_value = False
+    session_holder.session.update_and_set_location_if_necessary = AsyncMock()
+
+    settings = Mock()
+    settings.killswitch = kill_switch_setting.value
+    settings.protocol = "restored-protocol"
+    settings.features.split_tunneling = SplitTunnelingSetting.from_dict({"enabled": False})
+    settings_persistence = Mock()
+    settings_persistence.get.return_value = settings
+
+    registry = Registry()
+    connection_persistence = Mock(ConnectionPersistence)
+    connection_persistence.load.return_value = None
+    if restored_connection_type:
+        registry.register(restored_connection_type)
+        connection_persistence.load.return_value = ConnectionParameters(
+            connection_id="connection-id",
+            backend=restored_connection_type.backend,
+            protocol=restored_connection_type.protocol,
+            server=Mock(),
+        )
+
+    return VPNConnector(
+        session_holder=session_holder,
+        settings_persistence=settings_persistence,
+        usage_reporting=Mock(),
+        registry=registry,
+        connection_persistence=connection_persistence,
+        kill_switch=kill_switch,
+        port_forward_file_handler=Mock(),
+    )
+
+
+def _new_connection():
+    connection = Mock()
+    connection.start = AsyncMock()
+    connection.add_persistence = AsyncMock()
+    return connection
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, expected_event_type", [
+    (RuntimeError("kill switch failure"), events.StateTaskFailed),
+    (KillSwitchPermissionError("owned by another user"), events.KillSwitchPermissionDenied),
+])
+async def test__on_connection_event_reports_state_task_failures_and_transitions_to_error_state(
+        error, expected_event_type
+):
+    """
+    A kill switch failure while connecting used to leave the state machine stuck in
+    Connecting state. Now it's reported and leads to the Error state, with the specific
+    event when the kill switch is owned by another user (VPNLINUX-2019).
+    """
+    kill_switch = AsyncMock()
+    connector = _connector(kill_switch)
+    await connector.initialize_state()
+    kill_switch.enable.side_effect = error
+
+    connection = _new_connection()
+    await connector._on_connection_event(events.Up(events.EventContext(connection=connection)))
+
+    connection.start.assert_not_called()
+    connector._usage_reporting.report_error.assert_called_once_with(error)
+    assert isinstance(connector.current_state, states.Error)
+    assert type(connector.current_state.context.event) is expected_event_type
+    assert connector.current_state.context.event.context.error is error
+
+
+@pytest.mark.asyncio
+async def test_disconnecting_from_error_stops_the_connection():
+    """
+    E.g. after the kill switch failed while connecting: disconnecting goes through the
+    Disconnecting state, which stops the connection, and then to Disconnected once the
+    connection reports it's down.
+    """
+    kill_switch = AsyncMock()
+    connector = _connector(kill_switch)
+    await connector.initialize_state()
+    kill_switch.enable.side_effect = RuntimeError("kill switch failure")
+    connection = _new_connection()
+    connection.stop = AsyncMock()
+    connection.remove_persistence = AsyncMock()
+    await connector._on_connection_event(events.Up(events.EventContext(connection=connection)))
+    assert isinstance(connector.current_state, states.Error)
+
+    await connector.disconnect()
+
+    assert isinstance(connector.current_state, states.Disconnecting)
+    connection.stop.assert_called_once()
+
+    await connector._on_connection_event(
+        events.Disconnected(events.EventContext(connection=connection))
+    )
+
+    assert isinstance(connector.current_state, states.Disconnected)
+    connection.remove_persistence.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_error_state_task_failures_are_reported_without_leading_to_a_new_error_state():
+    kill_switch = AsyncMock()
+    connector = _connector(kill_switch)
+    await connector.initialize_state()
+    connecting_error = RuntimeError("kill switch failure")
+    kill_switch.enable.side_effect = connecting_error
+    persistence_error = RuntimeError("persistence failure")
+    connection = _new_connection()
+    connection.add_persistence.side_effect = persistence_error
+
+    await connector._on_connection_event(events.Up(events.EventContext(connection=connection)))
+
+    # Both failures are reported: the one leading to the Error state, and the one of the
+    # Error state's own tasks, which doesn't lead to a new Error state.
+    assert connector._usage_reporting.report_error.call_args_list == [
+        call(connecting_error), call(persistence_error)
+    ]
+    assert isinstance(connector.current_state, states.Error)
+    assert connector.current_state.context.event.context.error is connecting_error
+    connection.add_persistence.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_initialize_state_reports_initial_state_task_failures_and_transitions_to_error_state():
+    """E.g. a restored Connected connection whose kill switch can't be enabled at startup."""
+    kill_switch = AsyncMock()
+    error = RuntimeError("kill switch failure")
+    kill_switch.enable.side_effect = error
+    connector = _connector(kill_switch, _restored_connection_type(states.Connected))
+
+    await connector.initialize_state()
+
+    assert isinstance(connector.current_state, states.Error)
+    assert connector.current_state.context.event.context.error is error
+    connector._usage_reporting.report_error.assert_called_once_with(error)
+
+
+@pytest.mark.asyncio
+async def test_initialize_state_does_not_transition_when_initial_state_tasks_succeed():
+    connector = _connector(AsyncMock(), _restored_connection_type(states.Connected))
+
+    await connector.initialize_state()
+
+    connector._usage_reporting.report_error.assert_not_called()
+    assert isinstance(connector.current_state, states.Connected)
+    assert connector.current_state.context.event.type is events.Initialized.type
+
+
+@pytest.mark.asyncio
+async def test_initialize_state_makes_connection_events_wait_for_the_initial_state_tasks():
+    """
+    The connection is registered before the initial state's tasks run, so a connection
+    event (e.g. the VPN dropping) can arrive meanwhile. It's only processed once the
+    initial tasks are done, instead of running concurrently with them.
+    """
+    calls = []
+    initial_tasks_blocked = asyncio.Event()
+    unblock_initial_tasks = asyncio.Event()
+
+    async def enable(*_args, **_kwargs):
+        initial_tasks_blocked.set()
+        await unblock_initial_tasks.wait()
+        calls.append("enable")
+
+    kill_switch = AsyncMock()
+    kill_switch.enable.side_effect = enable
+    kill_switch.disable.side_effect = lambda: calls.append("disable")
+    connector = _connector(kill_switch, _restored_connection_type(states.Connected))
+
+    initialization = asyncio.create_task(connector.initialize_state())
+    await initial_tasks_blocked.wait()
+    initial_state = connector.current_state
+    connection = connector.current_connection
+
+    # The VPN drops while the initial Connected tasks are still running.
+    disconnection = asyncio.create_task(connector._on_connection_event(
+        events.Disconnected(events.EventContext(connection=connection))
+    ))
+    await asyncio.sleep(0)
+    assert connector.current_state is initial_state
+
+    unblock_initial_tasks.set()
+    await asyncio.gather(initialization, disconnection)
+
+    assert isinstance(connector.current_state, states.Disconnected)
+    # The Disconnected tasks only disabled the kill switch after the initial Connected tasks
+    # enabled it.
+    assert calls == ["enable", "disable"]
+
+
+@pytest.mark.asyncio
+async def test_initialize_state_keeps_the_kill_switch_as_it_was_when_restoring_an_error_state():
+    """
+    A restored Error state means the previous run ended in Error (or the connection failed
+    while the app wasn't running): the kill switch is kept as the previous run left it, as
+    the Error state does at runtime.
+    """
+    kill_switch = AsyncMock()
+    connector = _connector(kill_switch, _restored_connection_type(states.Error))
+
+    await connector.initialize_state()
+
+    assert isinstance(connector.current_state, states.Error)
+    assert kill_switch.method_calls == []
+
+
+@pytest.mark.asyncio
+async def test_state_changes_require_the_lock_to_be_held():
+    """
+    The methods changing the state rely on their callers taking the lock, so they check
+    it instead of silently processing events concurrently.
+    """
+    connector = _connector(AsyncMock())
+    event = events.Up(events.EventContext(connection=_new_connection()))
+
+    for change_state in (
+        lambda: connector._process_event_chain(event),
+        lambda: connector._handle_on_event(event),
+        lambda: connector._update_state(states.Disconnected()),
+    ):
+        with pytest.raises(RuntimeError):
+            await change_state()
+
 
 def _connector_publisher(session_holder_mock):
     publisher = Publisher()

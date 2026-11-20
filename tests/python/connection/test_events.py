@@ -54,7 +54,18 @@ def test_base_class_expected_event():
         (events.Timeout.type, StateMachineEventEnum.TIMEOUT),
         (events.AuthDenied.type, StateMachineEventEnum.AUTH_DENIED),
         (events.UnexpectedError.type, StateMachineEventEnum.UNEXPECTED_ERROR),
+        (events.StateTaskFailed.type, StateMachineEventEnum.STATE_TASK_FAILED),
+        (events.KillSwitchPermissionDenied.type, StateMachineEventEnum.KILL_SWITCH_PERMISSION_DENIED),
     ]
 )
 def test_individual_events(event_class, expected_event):
     assert event_class == expected_event
+
+
+def test_event_types_include_nested_concrete_events_and_exclude_abstract_ones():
+    assert events.KillSwitchPermissionDenied in events.EVENT_TYPES
+    assert events.StateTaskFailed in events.EVENT_TYPES
+    assert events.Error not in events.EVENT_TYPES
+    assert all(event_type.type is not None for event_type in events.EVENT_TYPES)
+    # Each event type has its own enum value.
+    assert len({event_type.type for event_type in events.EVENT_TYPES}) == len(events.EVENT_TYPES)

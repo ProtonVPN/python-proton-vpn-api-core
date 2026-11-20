@@ -128,6 +128,11 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         if self._vpn_connector:
             return self._vpn_connector
 
+        # Loading the settings enables usage reporting according to the user's setting, so
+        # that failures while initializing the connector (e.g. in the initial state's tasks)
+        # can be reported. The connector reads the same (cached) settings anyway.
+        await self.load_settings()
+
         self._vpn_connector = await VPNConnector.get(
             session_holder=self._session_holder,
             settings_persistence=self._settings_persistence,

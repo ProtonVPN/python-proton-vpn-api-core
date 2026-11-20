@@ -24,6 +24,7 @@ import pytest
 from proton.vpn.connection import states, events
 from proton.vpn.connection.enum import KillSwitchSetting
 from proton.vpn.connection.exceptions import ConcurrentConnectionsError
+from proton.vpn.killswitch.interface.exceptions import KillSwitchPermissionError
 from proton.vpn.core.settings.split_tunneling import SplitTunneling as SplitTunnelingSetting
 from proton.vpn.split_tunneling.exceptions import SplitTunnelingError
 
@@ -42,6 +43,9 @@ def test_state_on_event_logs_warning_when_event_did_not_cause_state_transition(c
 
         def _on_event(self, event: events.Event) -> states.State:
             return self
+
+        async def _run_tasks(self):
+            return None
 
     state = DummyState(states.StateContext())
 
@@ -123,7 +127,8 @@ def test_happy_flow_state_transitions(state_type, event_type, expected_next_stat
     (events.Down, states.Disconnected),
     (events.Disconnected, states.Disconnected),
     (events.Connected, states. Disconnected),  # Invalid event.
-    (events.UnexpectedError, states.Disconnected)  # Invalid event.
+    (events.UnexpectedError, states.Disconnected),  # Invalid event.
+    (events.StateTaskFailed, states.Disconnected)  # Invalid event.
 ])
 def test_disconnected_on_event_transitions(event_type, expected_next_state_type):
     assert_state_transition(states.Disconnected, event_type, expected_next_state_type)
@@ -133,6 +138,7 @@ def test_disconnected_on_event_transitions(event_type, expected_next_state_type)
     (events.Connected, states.Connected),
     (events.Down, states.Disconnecting),
     (events.UnexpectedError, states.Error),
+    (events.StateTaskFailed, states.Error),
     (events.Up, states.Disconnecting),  # Reconnection.
     (events.Disconnected, states.Disconnected)
 ])
@@ -144,6 +150,7 @@ def test_connecting_on_event_transitions(event_type, expected_next_state_type):
     (events.Down, states.Disconnecting),
     (events.Up, states.Disconnecting),  # Reconnection.
     (events.UnexpectedError, states.Error),
+    (events.StateTaskFailed, states.Error),
     (events.Disconnected, states.Disconnected),
     (events.Connected, states.Connected)
 ])
@@ -156,21 +163,55 @@ def test_connected_on_event_transitions(event_type, expected_next_state_type):
     (events.Up, states.Disconnecting),  # Reconnection.
     (events.Down, states.Disconnecting),
     (events.UnexpectedError, states.Disconnected),  # Errors events also signal VPN disconnection
+    (events.StateTaskFailed, states.Error),  # Except when stopping the connection failed.
     (events.Connected, states.Disconnecting)  # Invalid event.
 ])
 def test_disconnecting_on_event_transitions(event_type, expected_next_state_type):
     assert_state_transition(states.Disconnecting, event_type, expected_next_state_type)
 
 
+def test_disconnecting_passes_the_pending_reconnection_to_disconnected():
+    connection = Mock()
+    reconnection = Mock()
+    disconnecting = states.Disconnecting(
+        states.StateContext(connection=connection, reconnection=reconnection)
+    )
+
+    disconnected = disconnecting.on_event(
+        events.Disconnected(events.EventContext(connection=connection))
+    )
+
+    assert isinstance(disconnected, states.Disconnected)
+    assert disconnected.context.reconnection is reconnection
+
+
 @pytest.mark.parametrize("event_type, expected_next_state_type", [
-    (events.Down, states.Disconnected),
+    (events.Down, states.Disconnecting),  # The connection may still be up: it's stopped.
     (events.Up, states.Disconnecting),
     (events.UnexpectedError, states.Error),
+    (events.StateTaskFailed, states.Error),  # Its own task failures: stays in the same state.
     (events.Connected, states.Connected),
     (events.Disconnected, states.Error)  # Invalid event.
 ])
 def test_error_on_event_transitions(event_type, expected_next_state_type):
     assert_state_transition(states.Error, event_type, expected_next_state_type)
+
+
+def test_error_goes_through_disconnecting_on_down_to_stop_the_connection():
+    """
+    The connection may still be up in Error (e.g. a task failed while connected), so Down
+    leads to Disconnecting, which stops it, instead of straight to Disconnected.
+    """
+    connection = Mock()
+    error_state = states.Error(states.StateContext(connection=connection))
+    down = events.Down(events.EventContext(connection=connection))
+
+    disconnecting = error_state.on_event(down)
+
+    assert isinstance(disconnecting, states.Disconnecting)
+    assert disconnecting.context.connection is connection
+    assert disconnecting.context.reconnection is None
+    assert disconnecting.context.event is down
 
 
 @pytest.mark.parametrize("active_state_type", [
@@ -253,7 +294,12 @@ async def test_disconnected_run_tasks_does_not_disable_the_kill_switch_when_set_
 
 
 @pytest.mark.asyncio
-async def test_disconnected_run_tasks_when_reconnection_is_requested_and_should_return_up_event():
+@pytest.mark.parametrize("kill_switch_setting", [
+    KillSwitchSetting.PERMANENT, KillSwitchSetting.ON, KillSwitchSetting.OFF
+])
+async def test_disconnected_run_tasks_when_reconnection_is_requested_and_should_return_up_event(
+        kill_switch_setting
+):
     """
     When reconnection **is** requested while on the disconnected state then:
      - No connection tasks should be performed. It's very important that
@@ -262,46 +308,16 @@ async def test_disconnected_run_tasks_when_reconnection_is_requested_and_should_
     """
     context = AsyncMock()
     context.reconnection = Mock()
+    context.kill_switch_setting = kill_switch_setting
     disconnected = states.Disconnected(context=context)
 
     generated_event = await disconnected.run_tasks()
 
     assert context.method_calls == [
         call.connection.remove_persistence(),
-        # Kill switch is enabled to avoid leaks when switching servers.
-        call.kill_switch.enable(permanent=False)
     ]
     assert isinstance(generated_event, events.Up)
     assert generated_event.context.connection is context.reconnection
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kill_switch_setting, expected_permanent", [
-    (KillSwitchSetting.PERMANENT, True),
-    (KillSwitchSetting.ON, False),
-    (KillSwitchSetting.OFF, False),
-])
-async def test_disconnected_run_tasks_keeps_permanent_mode_while_switching_servers(
-        kill_switch_setting, expected_permanent
-):
-    """
-    Switching servers must not turn permanent mode off, even briefly.
-
-    Letting permanent default to False here disables boot persistence for the
-    length of the switch, and it stays off if the app or the machine dies in
-    that window.
-    """
-    context = AsyncMock()
-    context.reconnection = Mock()
-    context.kill_switch_setting = kill_switch_setting
-    disconnected = states.Disconnected(context=context)
-
-    await disconnected.run_tasks()
-
-    assert context.method_calls == [
-        call.connection.remove_persistence(),
-        call.kill_switch.enable(permanent=expected_permanent)
-    ]
 
 
 @pytest.mark.asyncio
@@ -347,7 +363,8 @@ async def test_connecting_run_tasks(kill_switch_setting):
 
     connecting = states.Connecting(context=context)
 
-    await connecting.run_tasks()
+    generated_event = await connecting.run_tasks()
+    assert generated_event is None  # No task failed.
 
     permanent_ks = kill_switch_setting == KillSwitchSetting.PERMANENT
     assert context.method_calls == [
@@ -370,7 +387,8 @@ async def test_connected_run_tasks(kill_switch_setting):
 
     connected = states.Connected(context)
 
-    await connected.run_tasks()
+    generated_event = await connected.run_tasks()
+    assert generated_event is None  # No task failed.
 
     if kill_switch_setting == KillSwitchSetting.ON:
         assert context.method_calls == [
@@ -398,7 +416,8 @@ async def test_disconnecting_run_tasks_only_stops_connection_when_reconnection_i
     context.reconnection = None
     disconnecting = states.Disconnecting(context=context)
 
-    await disconnecting.run_tasks()
+    generated_event = await disconnecting.run_tasks()
+    assert generated_event is None  # No task failed.
 
     assert context.method_calls == [call.connection.stop()]
 
@@ -418,7 +437,8 @@ async def test_disconnecting_run_tasks_enables_kill_switch_before_stopping_conne
     context.kill_switch_setting = kill_switch_setting
     disconnecting = states.Disconnecting(context=context)
 
-    await disconnecting.run_tasks()
+    generated_event = await disconnecting.run_tasks()
+    assert generated_event is None  # No task failed.
 
     assert context.method_calls == [
         call.kill_switch.enable(permanent=expected_permanent),
@@ -438,10 +458,11 @@ async def test_connected_run_tasks_swallows_split_tunneling_errors():
     context.split_tunneling.set_config = AsyncMock(side_effect=SplitTunnelingError("forced error"))
     connected = states.Connected(context)
 
-    await connected.run_tasks()
+    generated_event = await connected.run_tasks()
 
     # The split tunneling exception shouldn't have bubbled up when applying ST config
     context.split_tunneling.set_config.assert_called_once()
+    assert generated_event is None
 
 
 @pytest.mark.asyncio
@@ -454,10 +475,11 @@ async def test_disconnected_run_tasks_swallows_split_tunneling_errors():
     context.split_tunneling.clear_config = AsyncMock(side_effect=SplitTunnelingError("forced error"))
     disconnected = states.Disconnected(context)
 
-    await disconnected.run_tasks()
+    generated_event = await disconnected.run_tasks()
 
     # The split tunneling exception shouldn't have bubbled up when clearing ST config
     context.split_tunneling.clear_config.assert_called_once()
+    assert generated_event is None
 
 
 @pytest.mark.asyncio
@@ -466,8 +488,164 @@ async def test_error_state_run_tasks_persists_connection():
     connection = AsyncMock()
     error_state = states.Error(states.StateContext(connection=connection))
 
-    await error_state.run_tasks()
+    generated_event = await error_state.run_tasks()
+    assert generated_event is None  # No task failed.
 
     connection_calls = connection.method_calls
     assert len(connection_calls) == 1
     connection.add_persistence.assert_called_once()
+
+
+def _context_with_failing_kill_switch(error: Exception) -> states.StateContext:
+    connection = Mock()
+    connection.start = AsyncMock()
+    connection.add_persistence = AsyncMock()
+    context = states.StateContext(connection=connection)
+    # Instance attributes, to not leak into the StateContext class variables.
+    context.kill_switch = AsyncMock()
+    context.kill_switch.enable = AsyncMock(side_effect=error)
+    context.kill_switch_setting = KillSwitchSetting.ON
+    return context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_type", [states.Connecting, states.Connected])
+async def test_run_tasks_failure_transitions_to_error_state_carrying_the_original_exception(
+        state_type, caplog
+):
+    """
+    When a state task raises, run_tasks returns a StateTaskFailed event carrying
+    the original exception, which makes the state machine transition to Error
+    instead of staying stuck in the current state.
+    """
+    error = RuntimeError("kill switch failure")
+    state = state_type(_context_with_failing_kill_switch(error))
+
+    generated_event = await state.run_tasks()
+
+    assert isinstance(generated_event, events.StateTaskFailed)
+    assert generated_event.context.error is error
+    assert generated_event.context.connection is state.context.connection
+
+    new_state = state.on_event(generated_event)
+
+    assert isinstance(new_state, states.Error)
+    assert new_state.context.event is generated_event
+
+    # The original exception is logged at error level, with its traceback.
+    errors = [record for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert errors[0].exc_info[1] is error
+
+
+@pytest.mark.asyncio
+async def test_error_state_task_failures_dont_lead_to_a_new_error_state():
+    """
+    A failure of the Error state's own tasks is returned as StateTaskFailed (so that it's
+    reported), but the Error state stays as it is: a new Error state would run the same
+    failing tasks again, over and over.
+    """
+    connection = AsyncMock()
+    error = RuntimeError("persistence failure")
+    connection.add_persistence = AsyncMock(side_effect=error)
+    error_state = states.Error(states.StateContext(connection=connection))
+
+    generated_event = await error_state.run_tasks()
+
+    assert isinstance(generated_event, events.StateTaskFailed)
+    assert generated_event.context.error is error
+    assert error_state.on_event(generated_event) is error_state
+
+
+@pytest.mark.asyncio
+async def test_disconnecting_transitions_to_error_when_stopping_the_connection_fails():
+    """
+    The connection may still be up when stopping it failed, so Error is reached instead
+    of Disconnected, which would tear down the kill switch. The pending reconnection,
+    if any, is dropped.
+    """
+    connection = Mock()
+    error = RuntimeError("stop failure")
+    connection.stop = AsyncMock(side_effect=error)
+    context = states.StateContext(connection=connection, reconnection=Mock())
+    # Instance attributes, to not leak into the StateContext class variables.
+    context.kill_switch = AsyncMock()
+    context.kill_switch_setting = KillSwitchSetting.OFF
+    disconnecting = states.Disconnecting(context)
+
+    generated_event = await disconnecting.run_tasks()
+
+    assert isinstance(generated_event, events.StateTaskFailed)
+    assert generated_event.context.error is error
+
+    new_state = disconnecting.on_event(generated_event)
+
+    assert isinstance(new_state, states.Error)
+    assert new_state.context.connection is connection
+    assert new_state.context.reconnection is None
+    assert new_state.context.event is generated_event
+
+
+@pytest.mark.asyncio
+async def test_disconnecting_transitions_to_error_when_enabling_the_kill_switch_for_a_reconnection_fails():
+    """
+    Since VPNLINUX-1955, Disconnecting enables the kill switch before stopping the
+    connection when a reconnection is requested. If that fails, the connection is not
+    stopped and Error is reached.
+    """
+    connection = Mock()
+    connection.stop = AsyncMock()
+    context = states.StateContext(connection=connection, reconnection=Mock())
+    error = RuntimeError("kill switch failure")
+    context.kill_switch = AsyncMock()
+    context.kill_switch.enable = AsyncMock(side_effect=error)
+    context.kill_switch_setting = KillSwitchSetting.OFF
+    disconnecting = states.Disconnecting(context)
+
+    generated_event = await disconnecting.run_tasks()
+
+    connection.stop.assert_not_called()
+    assert isinstance(generated_event, events.StateTaskFailed)
+    assert generated_event.context.error is error
+    assert isinstance(disconnecting.on_event(generated_event), states.Error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_type", [states.Connecting, states.Connected])
+async def test_run_tasks_returns_kill_switch_permission_denied_when_the_kill_switch_is_owned_by_another_user(
+        state_type
+):
+    """
+    KillSwitchPermissionDenied is a StateTaskFailed, so it transitions like any other
+    task failure, while letting clients react to it specifically.
+    """
+    error = KillSwitchPermissionError("owned by another user")
+    state = state_type(_context_with_failing_kill_switch(error))
+
+    generated_event = await state.run_tasks()
+
+    assert isinstance(generated_event, events.KillSwitchPermissionDenied)
+    assert isinstance(generated_event, events.StateTaskFailed)
+    assert generated_event.context.error is error
+
+    new_state = state.on_event(generated_event)
+
+    assert isinstance(new_state, states.Error)
+    assert new_state.context.event is generated_event
+
+
+@pytest.mark.asyncio
+async def test_disconnecting_transitions_to_error_on_kill_switch_permission_denied():
+    connection = Mock()
+    connection.stop = AsyncMock()
+    context = states.StateContext(connection=connection, reconnection=Mock())
+    error = KillSwitchPermissionError("owned by another user")
+    context.kill_switch = AsyncMock()
+    context.kill_switch.enable = AsyncMock(side_effect=error)
+    context.kill_switch_setting = KillSwitchSetting.OFF
+    disconnecting = states.Disconnecting(context)
+
+    generated_event = await disconnecting.run_tasks()
+
+    assert isinstance(generated_event, events.KillSwitchPermissionDenied)
+    assert isinstance(disconnecting.on_event(generated_event), states.Error)

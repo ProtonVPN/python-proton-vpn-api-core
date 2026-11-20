@@ -301,13 +301,15 @@ class VPNConnector:  # pylint: disable=too-many-instance-attributes
             connection.register(self._on_connection_event)
 
         # Sets the initial state of the connector and triggers the tasks associated
-        # to the state.
-        await self._update_state(state)
-
-        # Makes sure that the kill switch state is inline with the current
-        # kill switch setting (e.g. if the KS setting is set to "permanent" then
-        # the permanent KS should be enabled, if it was not the case yet).
-        await self._apply_kill_switch_setting(StateContext.kill_switch_setting)
+        # to the state. If the tasks return an event (e.g. StateTaskFailed when one of
+        # them failed), it's processed as any other connection event. The lock makes
+        # connection events received meanwhile wait, as the connection is registered.
+        async with self._lock:
+            event = await self._update_state(state)
+            await self._process_event_chain(event)
+        # The kill switch setting isn't applied here: the initial state's tasks already do
+        # it (Disconnected, Connected), and a restored Error state keeps the kill switch as
+        # the previous run left it, as Error does at runtime.
 
     @property
     def current_state(self) -> states.State:
@@ -451,20 +453,30 @@ class VPNConnector:  # pylint: disable=too-many-instance-attributes
         """
         Handles the event by updating the current state of the connection,
         and returning a new event to be processed if any.
+        Must be called with the lock held.
         """
+        self._check_lock_is_held()
+        error = event.context.error
+        if isinstance(error, FeatureSyntaxError):
+            self._usage_reporting.report_error(error)
+            logger.error(msg=error.message, exc_info=error)
+            return None
+        if isinstance(error, FeatureError):
+            logger.warning(msg=error.message)
+            return None
+        if error:
+            # Any other error is unexpected: it's reported, and the event is then
+            # handled by the current state as any other (e.g. Connecting and
+            # Connected states transition to the Error state on error events).
+            self._usage_reporting.report_error(error)
+
         try:
             new_state = self.current_state.on_event(event)
-        except FeatureSyntaxError as excp:
-            self._usage_reporting.report_error(excp)
-            logger.exception(msg=excp.message)
-        except FeatureError as excp:
-            logger.warning(msg=excp.message)
         except Exception as excp:
             self._usage_reporting.report_error(excp)
             raise excp
-        else:
-            return await self._update_state(new_state)
-        return None
+
+        return await self._update_state(new_state)
 
     async def _on_connection_event(self, event: events.Event):
         """
@@ -473,14 +485,36 @@ class VPNConnector:  # pylint: disable=too-many-instance-attributes
         # The following lock guaranties that each new event is processed only
         # when the previous event was fully processed.
         async with self._lock:
-            triggered_events = 0
-            while event:
-                triggered_events += 1
-                if triggered_events > 99:
-                    raise RuntimeError("Maximum number of chained connection events was reached.")
-                event = await self._handle_on_event(event)
+            await self._process_event_chain(event)
+
+    async def _process_event_chain(self, event: Optional[events.Event]):
+        """
+        Processes the event and the ones it triggers, one after the other.
+        Must be called with the lock held (it's not reentrant).
+        """
+        self._check_lock_is_held()
+        triggered_events = 0
+        while event:
+            triggered_events += 1
+            if triggered_events > 99:
+                raise RuntimeError("Maximum number of chained connection events was reached.")
+            event = await self._handle_on_event(event)
+
+    def _check_lock_is_held(self):
+        """
+        Checks that the lock serializing state changes is held, as the methods changing the
+        state rely on their callers (_on_connection_event, initialize_state) taking it.
+        asyncio.Lock doesn't record its owner, so this only checks that it's held at all.
+        """
+        if not self._lock.locked():
+            raise RuntimeError("The connector lock must be held to change the state.")
 
     async def _update_state(self, new_state) -> Optional[events.Event]:
+        """
+        Sets the new state, runs its tasks and returns the event they return, if any.
+        Must be called with the lock held.
+        """
+        self._check_lock_is_held()
         if new_state is self.current_state:
             return None
 
@@ -547,8 +581,7 @@ class VPNConnector:  # pylint: disable=too-many-instance-attributes
         we only do this when we are in `Disconnected` state, to ensure
         that the environment is clean and we don't leave any residuals on a users machine.
         """
-        kill_switch_backend = KillSwitch.get(protocol=protocol)
-        StateContext.kill_switch = self._kill_switch or kill_switch_backend()
+        StateContext.kill_switch = self._kill_switch or KillSwitch.get(protocol=protocol)()
 
     def _set_split_tunneling_setting(self, st_setting: SplitTunnelingSetting):
 

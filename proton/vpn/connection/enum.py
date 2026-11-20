@@ -49,6 +49,8 @@ class StateMachineEventEnum(Enum):
     MAXIMUM_SESSIONS_REACHED = auto()
     UNHANDLED_ERROR = auto()
     TWOFA_REQUIRED = auto()
+    STATE_TASK_FAILED = auto()
+    KILL_SWITCH_PERMISSION_DENIED = auto()
 
 
 class KillSwitchSetting(IntEnum):

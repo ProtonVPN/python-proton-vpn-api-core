@@ -32,6 +32,7 @@ from proton.vpn.connection.enum import ConnectionStateEnum, KillSwitchSetting
 from proton.vpn.connection.events import EventContext
 from proton.vpn.connection.exceptions import ConcurrentConnectionsError
 from proton.vpn.killswitch.interface import KillSwitch
+from proton.vpn.killswitch.interface.exceptions import KillSwitchPermissionError
 from proton.vpn.split_tunneling.exceptions import SplitTunnelingError
 from proton.vpn.split_tunneling.interface import SplitTunneling
 from proton.vpn.core.settings.split_tunneling import SplitTunneling as SplitTunnelingSetting
@@ -130,8 +131,6 @@ class State(ABC):
         """Returns the new state based on the received event."""
         self._assert_no_concurrent_connections(event)
 
-        event.check_for_errors()
-
         new_state = self._on_event(event)
 
         if new_state is self:
@@ -150,6 +149,37 @@ class State(ABC):
         """Given an event, it returns the new state."""
 
     async def run_tasks(self) -> Optional[events.Event]:
+        """
+        Runs the tasks associated to this state when it becomes the current VPN state.
+
+        If a task fails, the exception is logged and returned in the context of a
+        StateTaskFailed event (KillSwitchPermissionDenied when the kill switch is owned
+        by another user), so that the state machine can transition accordingly
+        instead of being left stuck in the current state.
+
+        Returns an optional event to be processed next by the state machine.
+        """
+        try:
+            return await self._run_tasks()
+        except KillSwitchPermissionError as error:
+            self._log_task_error(error)
+            return events.KillSwitchPermissionDenied(
+                EventContext(connection=self.context.connection, error=error)
+            )
+        except Exception as error:  # pylint: disable=broad-except
+            self._log_task_error(error)
+            return events.StateTaskFailed(
+                EventContext(connection=self.context.connection, error=error)
+            )
+
+    def _log_task_error(self, error: Exception):
+        """Logs a state task error with its traceback. To be called from an except block."""
+        logger.exception(
+            f"Unexpected error running {type(self).__name__} state tasks: {error}"
+        )
+
+    @abstractmethod
+    async def _run_tasks(self) -> Optional[events.Event]:
         """Tasks to be run when this state instance becomes the current VPN state."""
 
     @property
@@ -171,29 +201,24 @@ class Disconnected(State):
 
         return self
 
-    async def run_tasks(self):
+    async def _run_tasks(self):
         # When the state machine is in disconnected state, a VPN connection
         # may have not been created yet.
         if self.context.connection:
             await self.context.connection.remove_persistence()
 
         if self.context.reconnection:
-            # Normally already enabled by Disconnecting. This covers reconnections requested
-            # after Disconnecting started (i.e. the user disconnected first).
-            # permanent is passed so permanent mode isn't turned off for the length of the switch.
-            await self.context.kill_switch.enable(
-                permanent=self.context.kill_switch_setting == KillSwitchSetting.PERMANENT
-            )
-
-            # When a reconnection is expected, an Up event is returned to start a new connection.
-            # straight away.
+            # Returning here skips the kill switch teardown below, so the kill switch
+            # isn't disabled for the length of the switch.
+            # When a reconnection is expected, an Up event is returned to start the new
+            # connection straight away.
             return events.Up(EventContext(connection=self.context.reconnection))
 
         if self.context.kill_switch_setting == KillSwitchSetting.PERMANENT:
-            # This is an abstraction leak of the network manager KS.
-            # The only reason for enabling permanent KS here is to switch from the
-            # routed KS to the full KS if the user cancels the connection while in
-            # Connecting state. Otherwise, the full KS should already be there.
+            # Re-enabling the permanent kill switch without a server removes the exception
+            # for the VPN server that Connecting adds, in case Disconnected is reached
+            # before Connected: the connection was cancelled or failed while connecting.
+            # It also acts as defense in depth: makes sure the permanent kill switch is in place.
             await self.context.kill_switch.enable(permanent=True)
         else:
             await self.context.kill_switch.disable()
@@ -250,7 +275,7 @@ class Connecting(State):
 
         return self
 
-    async def run_tasks(self):
+    async def _run_tasks(self):
         permanent_ks = self.context.kill_switch_setting == KillSwitchSetting.PERMANENT
 
         # The reason for always enabling the kill switch independently of the kill switch setting
@@ -301,7 +326,7 @@ class Connected(State):
 
         return self
 
-    async def run_tasks(self):
+    async def _run_tasks(self):
         if self.context.kill_switch_setting == KillSwitchSetting.OFF:
             await self.context.kill_switch.enable_ipv6_leak_protection()
             await self.context.kill_switch.disable()
@@ -317,8 +342,8 @@ class Connected(State):
                     logger.exception("Error setting split tunnel configuration")
 
         else:
-            # This is specific to the routing table KS implementation and should be removed.
-            # At this point we switch from the routed KS to the full-on KS.
+            # Re-enabling the kill switch without a server removes the exception for the VPN
+            # server that Connecting adds, now that the tunnel is up.
             await self.context.kill_switch.enable(
                 permanent=(self.context.kill_switch_setting == KillSwitchSetting.PERMANENT)
             )
@@ -336,6 +361,11 @@ class Disconnecting(State):
     notify_early = True
 
     def _on_event(self, event: events.Event):
+        if isinstance(event, events.StateTaskFailed):
+            # A task failed (e.g. stopping the connection), so the connection may still be
+            # up. Error keeps it and the kill switch as they are, dropping any reconnection.
+            return Error(StateContext(event=event, connection=self.context.connection))
+
         if isinstance(event, (events.Disconnected, events.Error)):
             # Note that error events signal disconnection from the VPN due to
             # unexpected reasons. In this case, since the goal of the
@@ -363,7 +393,7 @@ class Disconnecting(State):
 
         return self
 
-    async def run_tasks(self):
+    async def _run_tasks(self):
         if self.context.reconnection:
             # Enable the KS before stopping the current connection to avoid leaks while
             # switching servers. Traffic through the current VPN interface is still allowed.
@@ -376,13 +406,17 @@ class Disconnecting(State):
 
 class Error(State):
     """
-    Error is the state reached after a connection error.
+    Error is the state reached after an error event: an error reported by the VPN connection, or a
+    failure in a state's tasks. The VPN connection may still be up.
     """
     type = ConnectionStateEnum.ERROR
 
     def _on_event(self, event: events.Event):
         if isinstance(event, events.Down):
-            return Disconnected(StateContext(event=event, connection=event.context.connection))
+            # The connection may still be up (e.g. a task failed while connected), so it's
+            # stopped explicitly. stop() also handles connections that are already down or
+            # were never created (e.g. the error happened while connecting).
+            return Disconnecting(StateContext(event=event, connection=self.context.connection))
 
         if isinstance(event, events.Up):
             return Disconnecting(
@@ -401,12 +435,18 @@ class Error(State):
                 )
             )
 
+        if isinstance(event, events.StateTaskFailed):
+            # Already in Error: a failure of its own tasks (e.g. persisting the connection)
+            # is reported by the connector, but doesn't lead to a new Error state, which
+            # would run the same failing tasks again.
+            return self
+
         if isinstance(event, events.Error):
             return Error(StateContext(event=event, connection=event.context.connection))
 
         return self
 
-    async def run_tasks(self):
+    async def _run_tasks(self):
 
         logger.warning(
             "Reached connection error state: %s (%s)",
