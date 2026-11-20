@@ -1,3 +1,11 @@
+version: 6.2.0
+time: 2026/11/20 08:03
+author: Pep Llaneras
+email: josep.llaneras@proton.ch
+description:
+- "feat: add load recents/ save recents (country only) (Elena Švilpė)"
+- "fix: Enable kill switch on disconnecting state during reconnections (Pep Llaneras)"
+---
 version: 6.1.2
 time: 2026/11/06 08:03
 author: Axel Langenskiold
