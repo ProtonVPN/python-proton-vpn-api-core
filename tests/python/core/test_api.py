@@ -1,0 +1,226 @@
+"""
+Copyright (c) 2026 Proton AG
+
+This file is part of Proton VPN.
+
+Proton VPN is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Proton VPN is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
+"""
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from proton.vpn.connection.states import Connected, Disconnected, StateContext
+from proton.vpn.core.api import ProtonVPNAPI
+from proton.vpn.core.recents import CountryRecent, Recents, RecentsPersistence
+from proton.vpn.core.session_holder import ClientTypeMetadata
+from proton.vpn.core.vpnconnector import VPNConnector
+from proton.vpn.session import FREE_RESCOPE_FLAG, FeatureFlags, ServerList, VPNSession
+from proton.vpn.session.exceptions import ServerNotFoundError
+from proton.vpn.session.servers import LogicalServer, TierEnum
+
+
+def _server(server_id, exit_country, score):
+    return LogicalServer({
+        "ID": server_id,
+        "Name": f"{exit_country}#{server_id}",
+        "Status": 1,
+        "Servers": [{"Status": 1}],
+        "Score": score,
+        "Tier": int(TierEnum.FREE),  # connectable by free and paid users
+        "ExitCountry": exit_country,
+        "City": "City",
+        "Features": 0,
+    })
+
+
+DE_SLOW = _server("de-slow", "DE", score=2.0)
+DE_FAST = _server("de-fast", "DE", score=1.0)
+CH_FASTEST = _server("ch-fastest", "CH", score=0.5)
+
+DE = CountryRecent(exit_country="DE")
+CH = CountryRecent(exit_country="CH")
+
+CLIENT_CONFIG = Mock()
+
+
+def _session(free_rescope_enabled=True, user_tier=TierEnum.PLUS):
+    """A loaded session: by default, a paid user with Recents enabled."""
+    return VPNSession(
+        vpn_account=Mock(max_tier=user_tier),
+        server_list=ServerList(user_tier=user_tier, logicals=[DE_SLOW, DE_FAST, CH_FASTEST]),
+        client_config=CLIENT_CONFIG,
+        feature_flags=FeatureFlags({"toggles": [
+            {"name": FREE_RESCOPE_FLAG, "enabled": free_rescope_enabled}
+        ]}),
+        notifications=Mock(),
+    )
+
+
+async def _api_with_connector(free_rescope_enabled=True, user_tier=TierEnum.PLUS):
+    """An API over `_session(free_rescope_enabled, user_tier)` whose connector
+    is a mock. Returns the API, the connector and the subscriber the API
+    registered on the connector."""
+    cache_handler_mock = Mock()
+    cache_handler_mock.load.return_value = None
+
+    # The platform logger is set up once per process; test_logging.py
+    # expects to be the one setting it up.
+    with patch("proton.vpn.core.api.init_platform_logger"):
+        api = ProtonVPNAPI(
+            ClientTypeMetadata(type="gui"),
+            recents_persistence=RecentsPersistence(cache_handler_mock),
+            session=_session(free_rescope_enabled, user_tier),
+        )
+    connector_mock = Mock()
+    connector_mock.connect = AsyncMock()
+    with patch.object(VPNConnector, "get", AsyncMock(return_value=connector_mock)):
+        await api.get_vpn_connector()
+
+    connector_mock.register.assert_called_once()
+    subscriber = connector_mock.register.call_args.args[0]
+    return api, connector_mock, subscriber
+
+
+def _connected(server):
+    return Connected(StateContext(connection=Mock(server_id=server.id)))
+
+
+def _assert_connected_to(connector_mock, server):
+    connector_mock.get_vpn_server.assert_called_once_with(server, CLIENT_CONFIG)
+    connector_mock.connect.assert_awaited_once_with(connector_mock.get_vpn_server.return_value)
+
+
+@pytest.mark.asyncio
+async def test_connect_to_country_connects_to_the_fastest_server_in_the_country():
+    api, connector_mock, _ = await _api_with_connector()
+
+    await api.connect_to_country("DE")
+
+    _assert_connected_to(connector_mock, DE_FAST)
+
+
+@pytest.mark.asyncio
+async def test_connect_to_fastest_server_connects_to_the_fastest_server_in_any_country():
+    api, connector_mock, _ = await _api_with_connector()
+
+    await api.connect_to_fastest_server()
+
+    _assert_connected_to(connector_mock, CH_FASTEST)
+
+
+@pytest.mark.asyncio
+async def test_connect_to_server_connects_to_the_server_with_that_name():
+    api, connector_mock, _ = await _api_with_connector()
+
+    await api.connect_to_server("DE#de-slow")
+
+    _assert_connected_to(connector_mock, DE_SLOW)
+
+
+@pytest.mark.asyncio
+async def test_connect_to_country_raises_and_does_not_connect_when_no_server_is_available():
+    api, connector_mock, _ = await _api_with_connector()
+
+    with pytest.raises(ServerNotFoundError):
+        await api.connect_to_country("FR")
+
+    connector_mock.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_country_is_saved_once_the_connection_to_its_fastest_server_succeeds():
+    api, _, subscriber = await _api_with_connector()
+    # Loaded before the save, as the app does at startup: the recorder
+    # must update the copy the API keeps in memory, not only the file.
+    assert await api.load_recents() == Recents()
+
+    await api.connect_to_country("DE", record_recent=True)
+    await subscriber.status_update(_connected(DE_FAST))
+
+    assert await api.load_recents() == Recents((DE,))
+
+
+@pytest.mark.asyncio
+async def test_fastest_server_is_saved_as_its_country():
+    api, _, subscriber = await _api_with_connector()
+
+    await api.connect_to_fastest_server(record_recent=True)
+    await subscriber.status_update(_connected(CH_FASTEST))
+
+    assert await api.load_recents() == Recents((CH,))
+
+
+@pytest.mark.asyncio
+async def test_active_recent_is_the_recorded_country_until_the_user_disconnects():
+    api, _, subscriber = await _api_with_connector()
+
+    await api.connect_to_country("DE", record_recent=True)
+
+    assert api.active_recent == DE
+
+    await subscriber.status_update(Disconnected())
+
+    assert api.active_recent is None
+
+
+@pytest.mark.parametrize("connect, server", [
+    (lambda api: api.connect_to_country("DE"), DE_FAST),
+    (lambda api: api.connect_to_fastest_server(), CH_FASTEST),
+    (lambda api: api.connect_to_server("DE#de-fast"), DE_FAST),
+])
+@pytest.mark.asyncio
+async def test_connections_not_asked_to_be_recorded_replace_the_pending_recent(connect, server):
+    api, _, subscriber = await _api_with_connector()
+    await api.connect_to_country("DE", record_recent=True)
+
+    await connect(api)
+    await subscriber.status_update(_connected(server))
+
+    assert api.active_recent is None
+    assert await api.load_recents() == Recents()
+
+
+@pytest.mark.parametrize("free_rescope_enabled, user_tier, expected", [
+    (True, TierEnum.PLUS, True),
+    (True, TierEnum.FREE, False),
+    (False, TierEnum.PLUS, False),
+])
+@pytest.mark.asyncio
+async def test_recents_are_enabled_only_with_the_flag_on_and_a_paid_user(
+    free_rescope_enabled, user_tier, expected
+):
+    api, _, _ = await _api_with_connector(free_rescope_enabled, user_tier)
+
+    assert api.recents_enabled is expected
+
+
+@pytest.mark.parametrize("free_rescope_enabled, user_tier", [
+    (False, TierEnum.PLUS),
+    (True, TierEnum.FREE),
+])
+@pytest.mark.parametrize("connect, server", [
+    (lambda api: api.connect_to_country("DE", record_recent=True), DE_FAST),
+    (lambda api: api.connect_to_fastest_server(record_recent=True), CH_FASTEST),
+])
+@pytest.mark.asyncio
+async def test_connections_are_not_recorded_when_recents_are_disabled(
+    connect, server, free_rescope_enabled, user_tier
+):
+    api, _, subscriber = await _api_with_connector(free_rescope_enabled, user_tier)
+
+    await connect(api)
+    await subscriber.status_update(_connected(server))
+
+    assert api.active_recent is None
+    assert await api.load_recents() == Recents()

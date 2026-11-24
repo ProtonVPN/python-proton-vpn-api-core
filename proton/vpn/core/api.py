@@ -33,13 +33,17 @@ from proton.vpn.core.refresher.telemetry_publisher import (
     TELEMETRY_QUEUE_CAP, TelemetryPublisher,
 )
 from proton.vpn.core.refresher.vpn_data_refresher import VPNDataRefresher
-from proton.vpn.core.recents import RecentConnection, Recents, RecentsPersistence
+from proton.vpn.core.recents import (
+    CountryRecent, RecentConnection, Recents, RecentsPersistence,
+)
+from proton.vpn.core.recents_recorder import RecentsRecorder
 from proton.vpn.core.settings import Settings, SettingsPersistence
 from proton.vpn.core.session_holder import SessionHolder, ClientTypeMetadata
 from proton.vpn.session.dataclasses import LoginResult, BugReportForm, NPSSurveyResponse
 from proton.vpn.session.account import VPNAccount
 from proton.vpn.session.location_names_fetcher import LocationTranslations
-from proton.vpn.session import FeatureFlags
+from proton.vpn.session import FeatureFlags, FREE_RESCOPE_FLAG, VPNSession
+from proton.vpn.session.servers import LogicalServer, TierEnum
 from proton.vpn.core.protun_default import is_default_for_free_users
 from proton.vpn.core.usage import UsageReporting
 from proton.vpn.connection.vpnconnection import VPNConnection
@@ -75,18 +79,23 @@ def init_platform_logger(get_logger=proton.vpn.logging.getLogger):
 
 class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instance-attributes
     """Class exposing the Proton VPN facade."""
-    def __init__(self, client_type_metadata: ClientTypeMetadata,
+    def __init__(self, client_type_metadata: ClientTypeMetadata,  # pylint: disable=too-many-arguments
                  registry: Optional[Registry] = None,
-                 locale: Optional[str] = None):
-
+                 locale: Optional[str] = None,
+                 recents_persistence: Optional[RecentsPersistence] = None,
+                 session: Optional[VPNSession] = None):
         init_platform_logger()
 
         self._session_holder = SessionHolder(
             client_type_metadata=client_type_metadata,
+            session=session,
             locale=locale
         )
         self._settings_persistence = SettingsPersistence()
-        self._recents_persistence = RecentsPersistence()
+        self._recents_persistence = recents_persistence or RecentsPersistence()
+        # Must save through the same persistence as load_recents(), which
+        # serves its in-memory copy.
+        self._recents_recorder = RecentsRecorder(self._recents_persistence)
         self._vpn_connector = None
         self._usage_reporting = UsageReporting(
             client_type_metadata=client_type_metadata)
@@ -141,6 +150,7 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
             telemetry=self._telemetry_events,
         )
         self._vpn_connector.subscribe_to_certificate_updates(self.refresher)
+        self._vpn_connector.register(self._recents_recorder)
 
         return self._vpn_connector
 
@@ -198,11 +208,58 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._recents_persistence.get)
 
-    async def add_recent(self, recent: RecentConnection) -> Recents:
-        """Adds a connection the user successfully established to the recent
-        connections, saves them to disk and returns them."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._recents_persistence.add, recent)
+    @property
+    def recents_enabled(self) -> bool:
+        """Whether recent connections are recorded and shown."""
+        # Recents read the FreeRescope flag only here. When the flag retires,
+        # drop its check: `return self.user_tier != TierEnum.FREE`.
+        tier = self._session_holder.user_tier  # None when the session isn't loaded
+        return bool(self.feature_flags.get(FREE_RESCOPE_FLAG)) and tier not in (None, TierEnum.FREE)
+
+    @property
+    def active_recent(self) -> Optional[RecentConnection]:
+        """The recent the current connection was started from, or None if it
+        wasn't recorded (tray, autoconnect...) or the user disconnected."""
+        return self._recents_recorder.active
+
+    async def connect_to_country(self, country_code: str, record_recent: bool = False):
+        """Connects to the fastest available server in the country.
+
+        :param country_code: The ISO3166 code of the country.
+        :param record_recent: Whether to add the country to the recent
+            connections once the connection succeeds. Ignored unless
+            `recents_enabled`.
+        :raises ServerNotFoundError: if no server is available in the country.
+        """
+        server = self.server_list.get_fastest_in_country(country_code)
+        await self._connect(server, CountryRecent(server.exit_country) if record_recent else None)
+
+    async def connect_to_fastest_server(self, record_recent: bool = False):
+        """Connects to the fastest available server.
+
+        :param record_recent: Whether to add the country of the server to the
+            recent connections once the connection succeeds. Ignored unless
+            `recents_enabled`.
+        :raises ServerNotFoundError: if no server is available.
+        """
+        server = self.server_list.get_fastest()
+        await self._connect(server, CountryRecent(server.exit_country) if record_recent else None)
+
+    async def connect_to_server(self, server_name: str):
+        """Connects to the server with the given name.
+
+        :raises ServerNotFoundError: if there is no server with that name.
+        """
+        await self._connect(self.server_list.get_by_name(server_name), None)
+
+    async def _connect(self, server: LogicalServer, recent: Optional[RecentConnection]):
+        if self.recents_enabled:
+            # Every connection replaces the pending intent, so that one which
+            # shouldn't be recorded never commits an earlier one.
+            self._recents_recorder.capture(server.id, recent)
+        vpn_connector = await self.get_vpn_connector()
+        vpn_server = vpn_connector.get_vpn_server(server, self.client_config)
+        await vpn_connector.connect(vpn_server)
 
     def _update_default_settings(self):
         # Default to free user settings if the session is not loaded yet.
