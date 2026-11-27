@@ -37,7 +37,9 @@ from proton.vpn.session.dataclasses import \
     VPNLocation, \
     VPNSettings
 from proton.session.exceptions import ProtonAPIError, ProtonAPINotReachable
-from proton.vpn.session.exceptions import VPNAccountDecodeError, ServerListDecodeError
+from proton.vpn.session.exceptions import (
+    AppVersionNotSupportedError, VPNAccountDecodeError, ServerListDecodeError
+)
 from proton.vpn.session.servers.logicals import ServerList
 from proton.vpn.session.location_names_fetcher import LocationTranslations
 from proton.vpn.session.feature_flags_fetcher import FeatureFlags
@@ -265,30 +267,52 @@ class VPNSession(Session):
 
         return LoginResult(success=True, authenticated=True, twofa_required=False)
 
-    async def async_api_request(  # pylint: disable=keyword-arg-before-vararg
+    async def async_api_request(  # pylint: disable=too-many-arguments
             self, endpoint, jsondata=None, data=None, additional_headers=None,
-            *args, **kwargs
+            method=None, params=None, no_condition_check=False, return_raw=False
     ):
         """
         Adds client headers to API requests going through this method.
 
         Sent whether or not the endpoint uses them, API ignores when not needed.
         `auth` requests don't come through here, they have headers attached by hand.
+
+        :raises AppVersionNotSupportedError: if the API no longer supports this app
+            version. The session is cleared first, as the user has to log in again.
         """
         # Caller's headers unpacked last, they win on conflict.
         additional_headers = {**self._client_headers, **(additional_headers or {})}
 
         logger.info(f"'{endpoint}'", category="api", event="request")
 
-        return await super().async_api_request(
-            endpoint, jsondata, data, additional_headers, *args, **kwargs
-        )
+        try:
+            return await super().async_api_request(
+                endpoint, jsondata, data, additional_headers, method, params,
+                no_condition_check, return_raw
+            )
+        except ProtonAPIError as error:
+            if AppVersionNotSupportedError.matches(error):
+                # Same as when the session can't be refreshed: the session is
+                # cleared and the user has to log in again (with an updated app).
+                logger.warning("App version not supported by the API: clearing the session.")
+                await self._clear_session_locally(no_condition_check)
+                raise AppVersionNotSupportedError.from_proton_api_error(error) from error
+            raise
 
     async def logout(self, no_condition_check=False, additional_headers=None) -> bool:
         """
         Log out and reset session data.
+
+        If the logout request fails (e.g. the API is not reachable, or it no
+        longer supports this app version), the session is only cleared locally.
         """
-        result = await super().async_logout(no_condition_check, additional_headers)
+        try:
+            result = await super().async_logout(no_condition_check, additional_headers)
+        # Logging out must always work, whatever the logout request failed with.
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Logout request failed: clearing the session locally.")
+            await self._clear_session_locally(no_condition_check)
+            result = True
         self._vpn_account = None
         self._server_list = None
         self._client_config = None
@@ -297,6 +321,23 @@ class VPNSession(Session):
         self._location_names = None
         self._fetcher.clear_cache()
         return result
+
+    async def _clear_session_locally(self, no_condition_check: bool):
+        # Session.async_logout only clears the session once the API accepts the
+        # logout request. These are the same steps without the request:
+        # _requests_unlock persists the cleared session to the keyring
+        # (see fetch_session_data).
+        # The lock is a blocking file lock: wait until whoever holds it (e.g. a
+        # token refresh) releases it, as Session.async_refresh does, instead of
+        # blocking the event loop on it. Nothing runs between the wait and the
+        # lock, as there's no await in between.
+        await self._requests_wait(no_condition_check)
+        self._requests_lock(no_condition_check)
+        account_name = self.AccountName
+        try:
+            self._clear_local_data()
+        finally:
+            self._requests_unlock(no_condition_check, account_name)
 
     @property
     def logged_in(self) -> bool:

@@ -16,16 +16,19 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
+import asyncio
 import logging
 import tempfile
 from os.path import basename
-from unittest.mock import AsyncMock, patch, Mock
+from unittest.mock import AsyncMock, patch, Mock, call
 
 import pytest
-from proton.session.exceptions import ProtonAPINotReachable
+from proton.session import Session
+from proton.session.exceptions import ProtonAPIError, ProtonAPINotReachable
 from proton.session.transports import TransportFactory
 
 from proton.vpn.session import VPNSession
+from proton.vpn.session.exceptions import AppVersionNotSupportedError
 from proton.vpn.session.session import _client_headers
 from proton.vpn.session.dataclasses import BugReportForm
 from proton.vpn.session.dataclasses.notifications.nps_survey_response import NPSSurveyResponse
@@ -437,3 +440,159 @@ async def test_on_location_change_loads_are_recalculated_and_the_callback_is_not
     assert session._vpn_account.location is new_location
     assert session._server_list is fresh_list
     session.server_loads_updated_callback.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# App version no longer supported by the API
+# ---------------------------------------------------------------------------
+
+def api_error(http_code=422, body_code=5003) -> ProtonAPIError:
+    return ProtonAPIError(http_code, {}, {
+        "Code": body_code,
+        "Error": "This version of the app is no longer supported, "
+                 "please update to continue using the app",
+    })
+
+
+@pytest.mark.parametrize("body_code", [5002, 5003])
+@pytest.mark.asyncio
+async def test_api_request_raises_app_version_not_supported_error(
+    build_session, mock_transport, body_code
+):
+    mock_transport.async_api_request.side_effect = api_error(422, body_code)
+    session = build_session()
+
+    with pytest.raises(AppVersionNotSupportedError) as error:
+        await session.async_api_request("/foo")
+
+    # Still a ProtonAPIError, so the code handling those keeps working.
+    assert isinstance(error.value, ProtonAPIError)
+    assert error.value.error == api_error(422, body_code).error
+
+
+@pytest.mark.parametrize("body_code", [5002, 5003])
+@pytest.mark.asyncio
+async def test_api_request_clears_the_session_when_the_app_version_is_not_supported(
+    mock_transport, body_code
+):
+    session = logged_in_session(mock_transport)
+    mock_transport.async_api_request.side_effect = api_error(422, body_code)
+    keyring = Mock()  # Stands in for ProtonSSO, which stores the session in the keyring.
+    session.register_persistence_observer(keyring)
+
+    with pytest.raises(AppVersionNotSupportedError):
+        await session.async_api_request("/foo")
+
+    assert not session.authenticated
+    # Empty session data makes ProtonSSO delete the session from the keyring.
+    assert keyring.mock_calls[-1] == call._release_session_lock("username", {})
+
+
+@pytest.mark.asyncio
+async def test_api_request_keeps_the_session_on_other_api_errors(mock_transport):
+    session = logged_in_session(mock_transport)
+    mock_transport.async_api_request.side_effect = api_error(422, 2001)
+
+    with pytest.raises(ProtonAPIError):
+        await session.async_api_request("/foo")
+
+    assert session.authenticated
+
+
+@pytest.mark.asyncio
+async def test_api_request_does_not_lock_the_session_to_clear_it_with_no_condition_check(
+    mock_transport
+):
+    """The caller already holds the session lock: taking it again would block,
+    as ProtonSSO's lock is a blocking file lock."""
+    session = logged_in_session(mock_transport)
+    mock_transport.async_api_request.side_effect = api_error()
+    keyring = Mock()
+    session.register_persistence_observer(keyring)
+
+    with pytest.raises(AppVersionNotSupportedError):
+        await session.async_api_request("/foo", no_condition_check=True)
+
+    assert not session.authenticated
+    keyring._acquire_session_lock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_api_request_waits_for_the_session_lock_before_clearing_the_session(
+    mock_transport
+):
+    """E.g. a token refresh takes the session lock while the request is in
+    flight: clearing the session waits for it instead of blocking on it."""
+    session = logged_in_session(mock_transport)
+    keyring = Mock()
+    session.register_persistence_observer(keyring)
+
+    async def lock_the_session_and_reject_the_app_version(*_args, **_kwargs):
+        session._requests_lock()  # The token refresh starts.
+        raise api_error()
+    mock_transport.async_api_request.side_effect = lock_the_session_and_reject_the_app_version
+
+    request = asyncio.create_task(session.async_api_request("/foo"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert not request.done()
+    assert keyring._acquire_session_lock.call_count == 1
+
+    session._requests_unlock()  # The token refresh ends.
+    with pytest.raises(AppVersionNotSupportedError):
+        await request
+
+    assert not session.authenticated
+    assert keyring._acquire_session_lock.call_count == 2
+
+
+@pytest.mark.parametrize("http_code,body_code", [(422, 2001), (400, 5003)])
+@pytest.mark.asyncio
+async def test_api_request_raises_other_api_errors_unchanged(
+    build_session, mock_transport, http_code, body_code
+):
+    mock_transport.async_api_request.side_effect = api_error(http_code, body_code)
+    session = build_session()
+
+    with pytest.raises(ProtonAPIError) as error:
+        await session.async_api_request("/foo")
+
+    assert not isinstance(error.value, AppVersionNotSupportedError)
+
+
+def logged_in_session(mock_transport) -> VPNSession:
+    session = VPNSession()
+    # Session.__setstate__ only, to restore a logged-in session without
+    # VPNSession loading the VPN data caches from disk.
+    Session.__setstate__(session, {
+        "UID": "uid", "AccessToken": "access-token", "RefreshToken": "refresh-token",
+        "AccountName": "username",
+    })
+    session.transport_factory = TransportFactory(lambda _: mock_transport)
+    return session
+
+
+@pytest.mark.parametrize("error", [
+    api_error(422, 5003),
+    api_error(400, 2001),
+    ProtonAPINotReachable("Network unreachable"),
+    RuntimeError("Unexpected error"),
+])
+@pytest.mark.asyncio
+async def test_logout_logs_the_error_and_clears_the_session_locally_when_the_request_fails(
+    mock_transport, error, caplog
+):
+    session = logged_in_session(mock_transport)
+    mock_transport.async_api_request.side_effect = error
+    keyring = Mock()  # Stands in for ProtonSSO, which stores the session in the keyring.
+    session.register_persistence_observer(keyring)
+
+    assert await session.logout() is True
+
+    assert not session.authenticated
+    assert session._vpn_account is None
+    # Empty session data makes ProtonSSO delete the session from the keyring.
+    assert keyring.mock_calls[-1] == call._release_session_lock("username", {})
+    assert "Logout request failed" in caplog.text
+    assert str(error) in caplog.text

@@ -16,6 +16,24 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
+from proton.session.exceptions import ProtonAPIError
+
+
+class AppVersionNotSupportedError(ProtonAPIError):
+    """
+    The API rejects this app version, as invalid (5002) or no longer supported
+    (5003): the app needs to be updated. The API error message, translated
+    according to the x-pm-locale header, is meant to be shown to the user.
+
+    It's a ProtonAPIError, so code handling those keeps working.
+    """
+    HTTP_CODE = 422
+    BODY_CODES = (5002, 5003)
+
+    @classmethod
+    def matches(cls, error: ProtonAPIError) -> bool:
+        """Returns whether the API error means that this app version is rejected."""
+        return error.http_code == cls.HTTP_CODE and error.body_code in cls.BODY_CODES
 
 
 class VPNSessionNotLoadedError(Exception):
