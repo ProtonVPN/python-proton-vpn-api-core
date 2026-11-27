@@ -1,3 +1,11 @@
+version: 6.3.0
+time: 2026/11/27 08:03
+author: Elena Švilpė
+email: elena.svilpe@proton.ch
+description:
+- "feat: [VPNLINUX-1902] [Release blocker] Transition to Error state when a state's tasks fail (Pep Llaneras)"
+- "feat: [VPNLINUX-1980] move recents recorder to api-core (Elena Švilpė)"
+---
 version: 6.2.0
 time: 2026/11/20 08:03
 author: Pep Llaneras
