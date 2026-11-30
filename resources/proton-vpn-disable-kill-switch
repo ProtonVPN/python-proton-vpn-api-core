@@ -1,4 +1,7 @@
 #!/bin/sh
 # Run via pkexec by the app when another user owns the kill switch.
 # -I: runs as root, so never import from the caller's directory or environment.
+# Without an executable interpreter, exec would exit with 126 or 127, which callers can't tell from pkexec's own
+# "dismissed" (126) and "not authorized" (127): exit with 1 (failed) instead.
+[ -x /usr/bin/python3 ] || exit 1
 exec /usr/bin/python3 -I -m proton.vpn.killswitch.disable

@@ -26,7 +26,7 @@ setup(
         "pygobject", "pycairo", "jinja2"
     ],
     extras_require={
-        "development": ["pytest", "pytest-coverage", "pylint", "flake8", "pytest-asyncio", "PyYAML"]
+        "development": ["pytest", "pytest-coverage", "pylint", "flake8", "pytest-asyncio", "PyYAML", "behave"]
     },
     packages=['proton', 'proton.vpn'] + find_namespace_packages(include=[
         "proton.vpn.core*",
