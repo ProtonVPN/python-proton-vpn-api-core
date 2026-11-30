@@ -345,11 +345,10 @@ class Protun(LinuxNetworkManager, LocalAgentMixin):
         )
 
         if state is NM.VpnConnectionState.ACTIVATED:
+            # The tunnel is up, but the server may still reject the session:
+            # Connected is only sent once the local agent reports CONNECTED.
             logger.info("Starting local agent for domain: %s", self._vpnserver.domain)
             self._async_start_local_agent_listener()
-            self._notify_subscribers_threadsafe(
-                events.Connected(EventContext(connection=self))
-            )
         elif state is NM.VpnConnectionState.FAILED:
             if reason in [
                 NM.VpnConnectionStateReason.CONNECT_TIMEOUT,

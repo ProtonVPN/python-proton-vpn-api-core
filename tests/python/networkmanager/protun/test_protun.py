@@ -18,7 +18,12 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+import gi
+
+gi.require_version("NM", "1.0")  # noqa: required before importing NM module
+from gi.repository import NM
 
 import pytest
 
@@ -29,7 +34,9 @@ from proton.vpn.backend.networkmanager.protocol.protun.protun import (
     Protun, ProtunUDP, ProtunTCP, ProtunTLS, ProtunSmart, generate_capture_path,
 )
 from proton.vpn.backend.networkmanager.core.networkmanager import LinuxNetworkManager
+from proton.vpn.connection import events
 from proton.vpn.core.settings.packet_capture import PacketCaptureMode
+from proton.vpn.session.servers.types import TierEnum
 
 
 # ─── generate_capture_path ────────────────────────────────────────────────────
@@ -190,3 +197,108 @@ async def test_stop_packet_capture_sends_pcap_stop_command():
     mock_client.run.assert_called_once_with(
         mock_protun.Command.PcapStop.return_value
     )
+
+
+# ─── _on_state_changed ───────────────────────────────────────────────────────
+
+def _make_connection():
+    """Build a ProtunUDP connection. It needs a running asyncio loop, so it's
+    called from the async tests rather than from a fixture."""
+    connection = ProtunUDP(
+        Mock(), Mock(), Mock(), nm_client=Mock(), user_tier=TierEnum.PLUS
+    )
+    connection._notify_subscribers_threadsafe = Mock()
+    connection._async_start_local_agent_listener = Mock()
+    connection._async_stop_local_agent_listener = Mock()
+    return connection
+
+
+@pytest.mark.asyncio
+async def test_on_state_changed_activated_starts_local_agent_without_notifying_connected():
+    protun_connection = _make_connection()
+    protun_connection._on_state_changed(
+        None, NM.VpnConnectionState.ACTIVATED, NM.VpnConnectionStateReason.NONE
+    )
+
+    protun_connection._async_start_local_agent_listener.assert_called_once()
+    # Connected is only sent once the local agent reports CONNECTED.
+    protun_connection._notify_subscribers_threadsafe.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state, reason, expected_event",
+    [
+        (
+            NM.VpnConnectionState.FAILED,
+            NM.VpnConnectionStateReason.CONNECT_TIMEOUT,
+            events.Timeout
+        ),
+        (
+            NM.VpnConnectionState.FAILED,
+            NM.VpnConnectionStateReason.SERVICE_START_TIMEOUT,
+            events.Timeout
+        ),
+        (
+            NM.VpnConnectionState.FAILED,
+            NM.VpnConnectionStateReason.NO_SECRETS,
+            events.AuthDenied
+        ),
+        (
+            NM.VpnConnectionState.FAILED,
+            NM.VpnConnectionStateReason.LOGIN_FAILED,
+            events.AuthDenied
+        ),
+        (
+            NM.VpnConnectionState.FAILED,
+            NM.VpnConnectionStateReason.SERVICE_STOPPED,
+            events.UnexpectedError
+        ),
+        (
+            NM.VpnConnectionState.FAILED,
+            NM.VpnConnectionStateReason.UNKNOWN,
+            events.UnexpectedError
+        ),
+        (
+            NM.VpnConnectionState.DISCONNECTED,
+            NM.VpnConnectionStateReason.USER_DISCONNECTED,
+            events.Disconnected
+        ),
+        (
+            NM.VpnConnectionState.DISCONNECTED,
+            NM.VpnConnectionStateReason.DEVICE_DISCONNECTED,
+            events.DeviceDisconnected
+        ),
+        (
+            NM.VpnConnectionState.DISCONNECTED,
+            NM.VpnConnectionStateReason.NONE,
+            events.UnexpectedError
+        ),
+    ]
+)
+async def test_on_state_changed(state, reason, expected_event):
+    protun_connection = _make_connection()
+    protun_connection._on_state_changed(None, state, reason)
+
+    protun_connection._notify_subscribers_threadsafe.assert_called_once()
+    assert isinstance(
+        protun_connection._notify_subscribers_threadsafe.call_args.args[0],
+        expected_event
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        NM.VpnConnectionState.PREPARE,
+        NM.VpnConnectionState.NEED_AUTH,
+        NM.VpnConnectionState.CONNECT,
+        NM.VpnConnectionState.IP_CONFIG_GET,
+    ]
+)
+async def test_on_state_changed_ignores_intermediate_states(state):
+    protun_connection = _make_connection()
+    protun_connection._on_state_changed(None, state, NM.VpnConnectionStateReason.NONE)
+
+    protun_connection._notify_subscribers_threadsafe.assert_not_called()
