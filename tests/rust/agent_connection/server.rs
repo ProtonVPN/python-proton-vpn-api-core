@@ -59,8 +59,7 @@ impl Server {
         socket.read_exact(&mut buf).await?;
         let request_str = std::str::from_utf8(&buf)?;
         log::info!("received: {}", request_str);
-        let _request = serde_json::from_str::<Request>(request_str)
-            .expect("unable to deserialize Request");
+        let _request = serde_json::from_str::<Request>(request_str)?;
 
         let response = Response {
             status: Some(StatusMessage {
@@ -73,8 +72,7 @@ impl Server {
             error: None,
         };
 
-        let response_str = serde_json::to_string(&response)
-            .expect("unable to serialize Response");
+        let response_str = serde_json::to_string(&response)?;
 
         log::info!("sending: {}", &response_str);
         let payload = response_str.into_bytes();
