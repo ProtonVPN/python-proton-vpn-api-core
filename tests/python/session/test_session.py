@@ -20,7 +20,7 @@ import asyncio
 import logging
 import tempfile
 from os.path import basename
-from unittest.mock import AsyncMock, patch, Mock, call
+from unittest.mock import AsyncMock, patch, Mock, PropertyMock, call
 
 import pytest
 from proton.session import Session
@@ -30,6 +30,7 @@ from proton.session.transports import TransportFactory
 from proton.vpn.session import VPNSession
 from proton.vpn.session.exceptions import AppVersionNotSupportedError
 from proton.vpn.session.session import _client_headers
+from proton.vpn.session.human_verification import BrowserHumanVerification
 from proton.vpn.session.dataclasses import BugReportForm
 from proton.vpn.session.dataclasses.notifications.nps_survey_response import NPSSurveyResponse
 
@@ -395,6 +396,151 @@ def auth_session():
 @pytest.mark.asyncio
 async def test_login_sends_the_client_headers(auth_session):
     await auth_session.login("username", "password")
+
+    assert auth_session.received_headers == EXPECTED_AUTH_HEADERS
+
+
+CAPTCHA = BrowserHumanVerification("https://verify.proton.me/?methods=captcha", "hv-token", "captcha")
+HUMAN_VERIFICATION_HEADERS = {
+    "x-pm-human-verification-token": "hv-token",
+    "x-pm-human-verification-token-type": "captcha",
+}
+
+
+@pytest.mark.asyncio
+async def test_login_with_a_human_verification_sends_its_token_with_the_client_headers(
+        auth_session
+):
+    await auth_session.login("username", "password", human_verification=CAPTCHA)
+
+    assert auth_session.received_headers == {**EXPECTED_AUTH_HEADERS, **HUMAN_VERIFICATION_HEADERS}
+
+
+def _human_verification_error(methods, http_code=422, body_code=9001):
+    return ProtonAPIError(http_code, {}, {
+        "Code": body_code,
+        "Error": "Human verification required",
+        "Details": {
+            "HumanVerificationToken": "hv-token",
+            "WebUrl": f"https://verify.proton.me/?methods={methods}",
+        },
+    })
+
+
+@pytest.mark.asyncio
+async def test_login_returns_the_human_verification_the_api_asks_for(auth_session):
+    auth_session.async_authenticate = AsyncMock(side_effect=_human_verification_error("captcha"))
+
+    result = await auth_session.login("username", "password")
+
+    assert not result.success
+    assert not result.authenticated
+    assert result.human_verification_required
+    assert result.human_verification == BrowserHumanVerification(
+        "https://verify.proton.me/?methods=captcha", "hv-token", "captcha"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_code", [400, 422])
+async def test_login_returns_no_verification_when_the_api_rejects_the_completed_one(
+        auth_session, http_code
+):
+    auth_session.async_authenticate = AsyncMock(side_effect=ProtonAPIError(
+        http_code, {}, {"Code": 12087, "Error": "Invalid verification token"}
+    ))
+
+    result = await auth_session.login("username", "password", human_verification=CAPTCHA)
+
+    assert result.human_verification_required
+    assert result.human_verification is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    _human_verification_error("email"),
+    ProtonAPIError(422, {}, {"Code": 8002, "Error": "Incorrect login credentials"}),
+])
+async def test_login_raises_errors_it_cannot_turn_into_a_verification(auth_session, error):
+    auth_session.async_authenticate = AsyncMock(side_effect=error)
+
+    with pytest.raises(ProtonAPIError) as raised:
+        await auth_session.login("username", "password")
+
+    assert raised.value is error
+
+
+@pytest.mark.asyncio
+async def test_login_when_signed_in_sends_nothing(auth_session):
+    with patch.object(VPNSession, "logged_in", new_callable=PropertyMock, return_value=True), \
+            patch("proton.session.api.Session.async_api_request", new_callable=AsyncMock) as request:
+        result = await auth_session.login("username", "password", human_verification=CAPTCHA)
+
+    assert result.success
+    assert auth_session.received_headers is None
+    request.assert_not_awaited()
+
+
+VERIFY = BrowserHumanVerification(
+    "https://verify.proton.me/?methods=ownership-email", "hv-token", "ownership-email"
+)
+
+
+@pytest.mark.asyncio
+async def test_provide_human_verification_releases_the_held_session_with_its_token(auth_session):
+    with patch("proton.session.api.Session.async_api_request", new_callable=AsyncMock) as request:
+        result = await auth_session.provide_human_verification(VERIFY)
+
+    assert result.success
+    assert result.authenticated
+    endpoint, _jsondata, _data, headers, *_ = request.await_args.args
+    assert endpoint == "/vpn/v2"
+    assert headers == {
+        **EXPECTED_AUTH_HEADERS,
+        "x-pm-human-verification-token": "hv-token",
+        "x-pm-human-verification-token-type": "ownership-email",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, human_verification", [
+    (ProtonAPIError(400, {}, {"Code": 12087, "Error": "Invalid verification token"}), None),
+    (
+        _human_verification_error("ownership-email%2Cownership-sms"),
+        BrowserHumanVerification(
+            "https://verify.proton.me/?methods=ownership-email%2Cownership-sms",
+            "hv-token", "ownership-email,ownership-sms",
+        ),
+    ),
+])
+async def test_provide_human_verification_returns_what_the_api_still_asks_for(
+        auth_session, error, human_verification
+):
+    with patch("proton.session.api.Session.async_api_request", new_callable=AsyncMock,
+               side_effect=error):
+        result = await auth_session.provide_human_verification(VERIFY)
+
+    assert not result.success
+    assert result.authenticated
+    assert result.human_verification_required
+    assert result.human_verification == human_verification
+
+
+@pytest.mark.asyncio
+async def test_provide_human_verification_raises_other_errors(auth_session):
+    error = ProtonAPIError(500, {}, {"Code": 2500, "Error": "Internal error"})
+    with patch("proton.session.api.Session.async_api_request", new_callable=AsyncMock,
+               side_effect=error), \
+            pytest.raises(ProtonAPIError) as raised:
+        await auth_session.provide_human_verification(VERIFY)
+
+    assert raised.value is error
+
+
+@pytest.mark.asyncio
+async def test_2fa_after_a_human_verification_login_does_not_send_the_token(auth_session):
+    await auth_session.login("username", "password", human_verification=CAPTCHA)
+    await auth_session.provide_2fa_code("123456")
 
     assert auth_session.received_headers == EXPECTED_AUTH_HEADERS
 

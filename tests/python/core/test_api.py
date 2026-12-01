@@ -19,6 +19,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from proton.session.exceptions import ProtonAPIError
 
 from proton.vpn.connection.states import Connected, Disconnected, StateContext
 from proton.vpn.core.api import ProtonVPNAPI
@@ -26,7 +27,9 @@ from proton.vpn.core.recents import CountryRecent, Recents, RecentsPersistence
 from proton.vpn.core.session_holder import ClientTypeMetadata
 from proton.vpn.core.vpnconnector import VPNConnector
 from proton.vpn.session import FREE_RESCOPE_FLAG, FeatureFlags, ServerList, VPNSession
+from proton.vpn.session.dataclasses import LoginResult
 from proton.vpn.session.exceptions import ServerNotFoundError
+from proton.vpn.session.human_verification import BrowserHumanVerification
 from proton.vpn.session.servers import LogicalServer, TierEnum
 
 
@@ -224,3 +227,76 @@ async def test_connections_are_not_recorded_when_recents_are_disabled(
 
     assert api.active_recent is None
     assert await api.load_recents() == Recents()
+
+
+def _api_with_session_mock(session_mock):
+    with patch("proton.vpn.core.api.init_platform_logger"):
+        api = ProtonVPNAPI(ClientTypeMetadata(type="gui"))
+    api._session_holder = Mock(session=session_mock, get_session_for=Mock(return_value=session_mock))
+    return api
+
+
+HELD_ERROR = ProtonAPIError(422, {}, {
+    "Code": 9001,
+    "Error": "Human verification required",
+    "Details": {
+        "HumanVerificationToken": "hv-token",
+        "WebUrl": "https://verify.proton.me/?methods=ownership-email%2Cownership-sms",
+    },
+})
+VERIFY = BrowserHumanVerification(
+    "https://verify.proton.me/?methods=ownership-email%2Cownership-sms",
+    "hv-token", "ownership-email,ownership-sms",
+)
+
+
+@pytest.mark.asyncio
+async def test_login_returns_the_verification_the_api_asks_for_while_loading_the_vpn_data():
+    session_mock = Mock(loaded=False)
+    session_mock.login = AsyncMock(
+        return_value=LoginResult(success=True, authenticated=True, twofa_required=False)
+    )
+    session_mock.fetch_session_data = AsyncMock(side_effect=HELD_ERROR)
+    api = _api_with_session_mock(session_mock)
+
+    with patch.object(ProtonVPNAPI, "_update_default_settings") as update_default_settings:
+        result = await api.login("username", "password")
+
+    assert result == LoginResult(
+        success=False, authenticated=True, twofa_required=False,
+        human_verification_required=True, human_verification=VERIFY,
+    )
+    update_default_settings.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_submit_human_verification_loads_the_vpn_data_once_the_session_is_released():
+    released = LoginResult(success=True, authenticated=True, twofa_required=False)
+    session_mock = Mock(loaded=False)
+    session_mock.provide_human_verification = AsyncMock(return_value=released)
+    session_mock.fetch_session_data = AsyncMock()
+    api = _api_with_session_mock(session_mock)
+
+    with patch.object(ProtonVPNAPI, "_update_default_settings") as update_default_settings:
+        result = await api.submit_human_verification(VERIFY)
+
+    assert result == released
+    session_mock.provide_human_verification.assert_awaited_once_with(VERIFY)
+    session_mock.fetch_session_data.assert_awaited_once()
+    update_default_settings.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_login_raises_other_errors_while_loading_the_vpn_data():
+    error = ProtonAPIError(500, {}, {"Code": 2500, "Error": "Internal error"})
+    session_mock = Mock(loaded=False)
+    session_mock.login = AsyncMock(
+        return_value=LoginResult(success=True, authenticated=True, twofa_required=False)
+    )
+    session_mock.fetch_session_data = AsyncMock(side_effect=error)
+    api = _api_with_session_mock(session_mock)
+
+    with pytest.raises(ProtonAPIError) as raised:
+        await api.login("username", "password")
+
+    assert raised.value is error

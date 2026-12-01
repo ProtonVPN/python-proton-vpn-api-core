@@ -49,8 +49,11 @@ from proton.vpn.core.usage import UsageReporting
 from proton.vpn.connection.vpnconnection import VPNConnection
 
 from proton.session.api import Fido2Assertion
+from proton.session.exceptions import ProtonAPIError
 
 from proton.vpn.session.u2f_interaction import UserInteraction
+from proton.vpn.session.human_verification import BrowserHumanVerification
+from proton.vpn.session.session import human_verification_result
 
 import proton.vpn.platform.local_agent  # pylint: disable=no-name-in-module, import-error, line-too-long
 from proton.vpn.platform.telemetry import (  # pylint: disable=no-name-in-module, import-error
@@ -271,20 +274,54 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
             is_default_for_free_users(self._registry, self.feature_flags)
         )
 
-    async def login(self, username: str, password: str) -> LoginResult:
+    async def login(
+            self, username: str, password: str,
+            human_verification: Optional[BrowserHumanVerification] = None
+    ) -> LoginResult:
         """
         Logs the user in provided the right credentials.
         :param username: Proton account username.
         :param password: Proton account password.
-        :return: The login result.
+        :param human_verification: the verification the user completed in a browser, after a
+            previous login returned human_verification_required without being authenticated.
+        :return: The login result. When it requires a human verification and is authenticated,
+            the API holds the session until submit_human_verification sends the completed one.
         """
         session = self._session_holder.get_session_for(username)
 
-        result = await session.login(username, password)
+        result = await session.login(username, password, human_verification)
         if result.success and not session.loaded:
-            await session.fetch_session_data()
-            self._update_default_settings()
+            return await self._load_session_data(session, result)
 
+        return result
+
+    async def submit_human_verification(
+            self, human_verification: BrowserHumanVerification
+    ) -> LoginResult:
+        """
+        Submits the human verification the user completed in a browser, after a login returned
+        human_verification_required while authenticated.
+        :param human_verification: the completed verification.
+        :return: The login result.
+        """
+        session = self._session_holder.session
+        result = await session.provide_human_verification(human_verification)
+        if result.success and not session.loaded:
+            return await self._load_session_data(session, result)
+
+        return result
+
+    async def _load_session_data(self, session: VPNSession, result: LoginResult) -> LoginResult:
+        try:
+            await session.fetch_session_data()
+        except ProtonAPIError as error:
+            # Signed in, but the API holds the session until the user verifies it's them.
+            held = human_verification_result(error, authenticated=True)
+            if held is None:
+                raise
+            return held
+
+        self._update_default_settings()
         return result
 
     async def submit_2fa_code(self, code: str) -> LoginResult:

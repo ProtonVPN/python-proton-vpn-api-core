@@ -40,6 +40,9 @@ from proton.session.exceptions import ProtonAPIError, ProtonAPINotReachable
 from proton.vpn.session.exceptions import (
     AppVersionNotSupportedError, VPNAccountDecodeError, ServerListDecodeError
 )
+from proton.vpn.session.human_verification import (
+    BrowserHumanVerification, INVALID_HUMAN_VERIFICATION_TOKEN_CODE, is_human_verification_error
+)
 from proton.vpn.session.servers.logicals import ServerList
 from proton.vpn.session.location_names_fetcher import LocationTranslations
 from proton.vpn.session.feature_flags_fetcher import FeatureFlags
@@ -51,6 +54,37 @@ logger = logging.getLogger(__name__)
 BINARY_SERVER_STATUS = "BinaryServerStatus"
 LOCALE_HEADER = "x-pm-locale"
 TIMEZONE_HEADER = "x-pm-timezone"
+HUMAN_VERIFICATION_TOKEN_HEADER = "x-pm-human-verification-token"
+HUMAN_VERIFICATION_TOKEN_TYPE_HEADER = f"{HUMAN_VERIFICATION_TOKEN_HEADER}-type"
+
+
+def human_verification_result(error: ProtonAPIError, authenticated: bool) -> Optional[LoginResult]:
+    """
+    The login result for an API error asking for a human verification, or rejecting the completed
+    one. None for any other error, and when the browser can't complete the verification asked for.
+    """
+    if not is_human_verification_error(error):
+        return None
+
+    verification = None
+    if error.body_code != INVALID_HUMAN_VERIFICATION_TOKEN_CODE:
+        verification = BrowserHumanVerification.from_error(error)
+        if not verification:
+            return None
+
+    return LoginResult(
+        success=False, authenticated=authenticated, twofa_required=False,
+        human_verification_required=True, human_verification=verification
+    )
+
+
+def _human_verification_headers(human_verification: Optional[BrowserHumanVerification]) -> dict:
+    if not human_verification:
+        return {}
+    return {
+        HUMAN_VERIFICATION_TOKEN_HEADER: human_verification.token,
+        HUMAN_VERIFICATION_TOKEN_TYPE_HEADER: human_verification.token_type,
+    }
 
 
 def _client_headers(locale: Optional[str], timezone: Optional[str]) -> dict:
@@ -189,22 +223,63 @@ class VPNSession(Session):
 
         return state
 
-    async def login(self, username: str, password: str) -> LoginResult:
+    async def login(
+            self, username: str, password: str,
+            human_verification: Optional[BrowserHumanVerification] = None
+    ) -> LoginResult:
         """
         Logs the user in.
-        :returns: the login result, indicating whether it was successful
-        and whether 2FA is required or not.
+        :param human_verification: the verification the user completed in a browser, after a
+            previous login returned human_verification_required without being authenticated.
+        :returns: the login result, indicating whether it was successful, whether 2FA is
+            required and whether a human verification is required.
+        :raises ProtonAPIError: also when the API asks for a human verification the browser
+            can't complete.
         """
         if self.logged_in:
             return LoginResult(success=True, authenticated=True, twofa_required=False)
 
-        if not await self.async_authenticate(
-                username, password, additional_headers=self._client_headers
-        ):
+        # The token is single-use, so only this request carries it, not 2FA or later requests.
+        headers = self._client_headers | _human_verification_headers(human_verification)
+        try:
+            authenticated = await self.async_authenticate(
+                username, password, additional_headers=headers
+            )
+        except ProtonAPIError as error:
+            result = human_verification_result(error, authenticated=False)
+            if result is None:
+                raise
+            return result
+
+        if not authenticated:
             return LoginResult(success=False, authenticated=False, twofa_required=False)
 
         if self.needs_twofa:
             return LoginResult(success=False, authenticated=True, twofa_required=True)
+
+        return LoginResult(success=True, authenticated=True, twofa_required=False)
+
+    async def provide_human_verification(
+            self, human_verification: BrowserHumanVerification
+    ) -> LoginResult:
+        """
+        Submits the human verification the user completed in a browser, after a login returned
+        human_verification_required for an authenticated session: the API holds such a session
+        until the user verifies it's them, and any request with the verification releases it.
+        The API doesn't hold sign-ins of accounts with 2FA, so this never follows the 2FA step.
+        :returns: the login result, indicating whether the API released the session.
+        :raises ProtonAPIError: also when the API asks for a human verification the browser
+            can't complete.
+        """
+        try:
+            await self.async_api_request(
+                "/vpn/v2", additional_headers=_human_verification_headers(human_verification)
+            )
+        except ProtonAPIError as error:
+            result = human_verification_result(error, authenticated=True)
+            if result is None:
+                raise
+            return result
 
         return LoginResult(success=True, authenticated=True, twofa_required=False)
 
