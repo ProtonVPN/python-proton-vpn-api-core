@@ -23,12 +23,14 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass, fields
-from typing import ClassVar, Dict, Optional, Tuple, Type
+from dataclasses import asdict, dataclass, fields, replace
+from typing import Optional, Tuple
 
 from proton.vpn import logging
 from proton.utils.environment import VPNExecutionEnvironment
 from proton.vpn.core.cache_handler import CacheHandler
+from proton.vpn.core.connection_request import ConnectionRequest
+from proton.vpn.session.servers import LogicalServer
 
 
 logger = logging.getLogger(__name__)
@@ -39,83 +41,63 @@ RECENTS = os.path.join(
     "recents.json"
 )
 
-RECENTS_SCHEMA_VERSION = 1
-
 # One more than the number of rows displayed, since the active
 # connection is stored but not displayed.
 STORED_RECENTS_LIMIT = 6
 
 
-@dataclass(frozen=True)
-class RecentConnection:
-    """A place the user successfully connected to.
+def recent_for(request: ConnectionRequest, server: LogicalServer) -> ConnectionRequest:
+    """Returns the recent from the connection request.
 
-    Subclasses define one type of place each. The base class only holds
-    fields without defaults, so that subclasses can add required fields.
+    It is saved with the server's own name or country, which also normalises
+    the case of what the caller passed, so the same place is never saved twice.
     """
-    TYPE: ClassVar[str]
-    exit_country: str
-
-    def __post_init__(self):
-        # Raising TypeError lets recent_from_dict skip the item as malformed.
-        if not isinstance(self.exit_country, str) or not self.exit_country:
-            raise TypeError(f"Invalid exit_country: {self.exit_country!r}")
-
-    @property
-    def key(self) -> tuple:
-        """Identity of the place, used to drop duplicates."""
-        raise NotImplementedError
-
-    def to_dict(self) -> dict:
-        """Converts the recent connection to dict."""
-        return {"type": self.TYPE, **asdict(self)}
+    if request.server_name:
+        return replace(request, server_name=server.name)
+    # Fastest and country requests are both saved as the server's country.
+    return replace(request, country=server.exit_country)
 
 
-@dataclass(frozen=True)
-class CountryRecent(RecentConnection):
-    """A connection to a country, from a country row or the fastest server."""
-    TYPE: ClassVar[str] = "country"
-
-    @property
-    def key(self) -> tuple:
-        return (self.TYPE, self.exit_country)
+_REQUEST_FIELDS = frozenset(f.name for f in fields(ConnectionRequest))
 
 
-_RECENT_TYPES: Dict[str, Type[RecentConnection]] = {
-    cls.TYPE: cls for cls in (CountryRecent,)
-}
+def _recent_to_dict(recent: ConnectionRequest) -> dict:
+    # Fields at their default aren't written, so a field added later only
+    # appears on the items that use it, and older versions keep the others.
+    return {name: value for name, value in asdict(recent).items() if value is not None}
 
 
-def recent_from_dict(data: dict) -> Optional[RecentConnection]:
-    """Creates a recent connection from the provided dict.
-
-    Returns None if the dict has an unknown type or is malformed.
-    Unknown fields are ignored, so that files written by newer
-    versions can still be read.
-    """
-    type_name = data.get("type")
-    # Checked before the lookup: a list or dict can't be used as a dict key.
-    if not isinstance(type_name, str):
-        _log_malformed_recent(data)
-        return None
-
-    recent_type = _RECENT_TYPES.get(type_name)
-    if recent_type is None:
-        return None
-
-    known_fields = {f.name for f in fields(recent_type)}
-    try:
-        return recent_type(**{k: v for k, v in data.items() if k in known_fields})
-    except TypeError:
-        _log_malformed_recent(data)
-        return None
-
-
-def _log_malformed_recent(data: dict):
-    logger.warning(
-        msg=f"Dropping malformed recent connection: {data}",
-        category="recents", event="load"
+def _is_valid(data: dict) -> bool:
+    # Every field is a non-empty string, and there's exactly one of a server
+    # name or a country: a Fastest request is saved as its country.
+    return (
+        all(isinstance(value, str) and value for value in data.values())
+        and bool(data.get("server_name")) != bool(data.get("country"))
     )
+
+
+def _recent_from_dict(data: dict) -> Optional[ConnectionRequest]:
+    """Returns the recent stored in the dict, or None if it can't be read.
+
+    Items with an unknown field are skipped: every request field changes
+    where the recent connects to, so ignoring one is never safe.
+    """
+    unknown_fields = data.keys() - _REQUEST_FIELDS
+    if unknown_fields:
+        logger.info(
+            msg=f"Skipping recent connection with unknown fields {sorted(unknown_fields)}",
+            category="recents", event="load"
+        )
+        return None
+
+    if not _is_valid(data):
+        logger.warning(
+            msg=f"Dropping malformed recent connection: {data}",
+            category="recents", event="load"
+        )
+        return None
+
+    return ConnectionRequest(**data)
 
 
 @dataclass(frozen=True)
@@ -124,19 +106,16 @@ class Recents:
 
     Instances are immutable: methods return a new instance.
     """
-    items: Tuple[RecentConnection, ...] = ()
+    items: Tuple[ConnectionRequest, ...] = ()
 
-    def add(self, recent: RecentConnection) -> Recents:
+    def add(self, recent: ConnectionRequest) -> Recents:
         """Returns a copy with the recent connection moved to the top."""
-        others = tuple(item for item in self.items if item.key != recent.key)
+        others = tuple(item for item in self.items if item != recent)
         return Recents(((recent,) + others)[:STORED_RECENTS_LIMIT])
 
     def to_dict(self) -> dict:
         """Converts the recent connections to dict."""
-        return {
-            "version": RECENTS_SCHEMA_VERSION,
-            "recents": [item.to_dict() for item in self.items],
-        }
+        return {"recents": [_recent_to_dict(item) for item in self.items]}
 
     @staticmethod
     def from_dict(data: Optional[dict]) -> Recents:
@@ -144,14 +123,14 @@ class Recents:
 
         Invalid data results in an empty list rather than an error.
         """
-        if not isinstance(data, dict) or data.get("version") != RECENTS_SCHEMA_VERSION:
+        if not isinstance(data, dict):
             return Recents()
 
         items = data.get("recents")
         if not isinstance(items, list):
             return Recents()
 
-        recents = (recent_from_dict(item) for item in items if isinstance(item, dict))
+        recents = (_recent_from_dict(item) for item in items if isinstance(item, dict))
         return Recents(tuple(recent for recent in recents if recent is not None))
 
 
@@ -169,7 +148,7 @@ class RecentsPersistence:
 
         return self._recents
 
-    def add(self, recent: RecentConnection) -> Recents:
+    def add(self, recent: ConnectionRequest) -> Recents:
         """Adds the recent connection, stores the result to disk and returns it."""
         self._recents = self.get().add(recent)
         self._cache_handler.save(self._recents.to_dict())

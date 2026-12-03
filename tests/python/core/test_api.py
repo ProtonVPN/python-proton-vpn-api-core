@@ -23,7 +23,8 @@ from proton.session.exceptions import ProtonAPIError
 
 from proton.vpn.connection.states import Connected, Disconnected, StateContext
 from proton.vpn.core.api import ProtonVPNAPI
-from proton.vpn.core.recents import CountryRecent, Recents, RecentsPersistence
+from proton.vpn.core.connection_request import ConnectionRequest
+from proton.vpn.core.recents import Recents, RecentsPersistence
 from proton.vpn.core.session_holder import ClientTypeMetadata
 from proton.vpn.core.vpnconnector import VPNConnector
 from proton.vpn.session import FREE_RESCOPE_FLAG, FeatureFlags, ServerList, VPNSession
@@ -51,8 +52,8 @@ DE_SLOW = _server("de-slow", "DE", score=2.0)
 DE_FAST = _server("de-fast", "DE", score=1.0)
 CH_FASTEST = _server("ch-fastest", "CH", score=0.5)
 
-DE = CountryRecent(exit_country="DE")
-CH = CountryRecent(exit_country="CH")
+DE = ConnectionRequest(country="DE")
+CH = ConnectionRequest(country="CH")
 
 CLIENT_CONFIG = Mock()
 
@@ -70,12 +71,15 @@ def _session(free_rescope_enabled=True, user_tier=TierEnum.PLUS):
     )
 
 
-async def _api_with_connector(free_rescope_enabled=True, user_tier=TierEnum.PLUS):
+async def _api_with_connector(
+        free_rescope_enabled=True, user_tier=TierEnum.PLUS, cache_handler_mock=None
+):
     """An API over `_session(free_rescope_enabled, user_tier)` whose connector
     is a mock. Returns the API, the connector and the subscriber the API
     registered on the connector."""
-    cache_handler_mock = Mock()
-    cache_handler_mock.load.return_value = None
+    if cache_handler_mock is None:
+        cache_handler_mock = Mock()
+        cache_handler_mock.load.return_value = None
 
     # The platform logger is set up once per process; test_logging.py
     # expects to be the one setting it up.
@@ -102,6 +106,93 @@ def _connected(server):
 def _assert_connected_to(connector_mock, server):
     connector_mock.get_vpn_server.assert_called_once_with(server, CLIENT_CONFIG)
     connector_mock.connect.assert_awaited_once_with(connector_mock.get_vpn_server.return_value)
+
+
+@pytest.mark.parametrize("request_, server", [
+    (ConnectionRequest(server_name="DE#de-slow"), DE_SLOW),
+    (ConnectionRequest(country="DE"), DE_FAST),
+    (ConnectionRequest(), CH_FASTEST),
+])
+@pytest.mark.asyncio
+async def test_connect_connects_to_the_server_the_request_resolves_to_and_returns_it(
+    request_, server
+):
+    api, connector_mock, _ = await _api_with_connector()
+
+    assert await api.connect(request_) == server
+
+    _assert_connected_to(connector_mock, server)
+
+
+@pytest.mark.parametrize("request_", [
+    ConnectionRequest(server_name="DE#gone"),
+    ConnectionRequest(country="FR"),
+])
+@pytest.mark.asyncio
+async def test_connect_raises_and_does_not_connect_when_no_server_matches(request_):
+    api, connector_mock, _ = await _api_with_connector()
+
+    with pytest.raises(ServerNotFoundError):
+        await api.connect(request_)
+
+    connector_mock.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_server_is_saved_once_the_connection_succeeds():
+    api, _, subscriber = await _api_with_connector()
+    request = ConnectionRequest(server_name="DE#de-slow")
+
+    await api.connect(request, record_recent=True)
+    await subscriber.status_update(_connected(DE_SLOW))
+
+    assert await api.load_recents() == Recents((
+        request,
+    ))
+
+
+@pytest.mark.asyncio
+async def test_recent_servers_missing_from_the_server_list_are_left_out_but_stay_stored():
+    cache_handler_mock = Mock()
+    cache_handler_mock.load.return_value = {"recents": [
+        {"server_name": "XX#1"},
+        {"server_name": "DE#de-slow"},
+        {"country": "FR"},  # Kept: countries aren't checked.
+    ]}
+    api, _, subscriber = await _api_with_connector(cache_handler_mock=cache_handler_mock)
+
+    assert await api.load_recents() == Recents((
+        ConnectionRequest(server_name="DE#de-slow"),
+        ConnectionRequest(country="FR"),
+    ))
+
+    await api.connect_to_country("CH", record_recent=True)
+    await subscriber.status_update(_connected(CH_FASTEST))
+
+    saved = cache_handler_mock.save.call_args.args[0]
+    assert {"server_name": "XX#1"} in saved["recents"]
+
+
+@pytest.mark.asyncio
+async def test_server_passed_in_lowercase_is_saved_with_the_server_name():
+    api, _, subscriber = await _api_with_connector()
+
+    await api.connect(ConnectionRequest(server_name="de#de-slow"), record_recent=True)
+    await subscriber.status_update(_connected(DE_SLOW))
+
+    assert await api.load_recents() == Recents((
+        ConnectionRequest(server_name="DE#de-slow"),
+    ))
+
+
+@pytest.mark.asyncio
+async def test_connect_saves_nothing_unless_asked_to():
+    api, _, subscriber = await _api_with_connector()
+
+    await api.connect(ConnectionRequest(server_name="DE#de-slow"))
+    await subscriber.status_update(_connected(DE_SLOW))
+
+    assert await api.load_recents() == Recents()
 
 
 @pytest.mark.asyncio
@@ -149,6 +240,17 @@ async def test_country_is_saved_once_the_connection_to_its_fastest_server_succee
     assert await api.load_recents() == Recents()
 
     await api.connect_to_country("DE", record_recent=True)
+    await subscriber.status_update(_connected(DE_FAST))
+
+    assert await api.load_recents() == Recents((DE,))
+
+
+@pytest.mark.asyncio
+async def test_country_passed_in_lowercase_is_saved_as_the_server_country():
+    api, _, subscriber = await _api_with_connector()
+
+    # The server list's country rows pass lowercase codes.
+    await api.connect_to_country("de", record_recent=True)
     await subscriber.status_update(_connected(DE_FAST))
 
     assert await api.load_recents() == Recents((DE,))
@@ -213,6 +315,8 @@ async def test_recents_are_enabled_only_with_the_flag_on_and_a_paid_user(
     (True, TierEnum.FREE),
 ])
 @pytest.mark.parametrize("connect, server", [
+    (lambda api: api.connect(
+        ConnectionRequest(server_name="DE#de-slow"), record_recent=True), DE_SLOW),
     (lambda api: api.connect_to_country("DE", record_recent=True), DE_FAST),
     (lambda api: api.connect_to_fastest_server(record_recent=True), CH_FASTEST),
 ])

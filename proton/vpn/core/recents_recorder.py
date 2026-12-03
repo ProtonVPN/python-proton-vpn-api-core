@@ -24,7 +24,8 @@ from typing import Optional, Tuple
 
 from proton.vpn import logging
 from proton.vpn.connection import states
-from proton.vpn.core.recents import RecentConnection, RecentsPersistence
+from proton.vpn.core.connection_request import ConnectionRequest
+from proton.vpn.core.recents import RecentsPersistence
 
 logger = logging.getLogger(__name__)
 
@@ -41,18 +42,18 @@ class RecentsRecorder:
     def __init__(self, recents_persistence: RecentsPersistence):
         self._recents_persistence = recents_persistence
         # The server ID the intent was captured for, and the intent itself.
-        self._pending: Optional[Tuple[str, RecentConnection]] = None
+        self._pending: Optional[Tuple[str, ConnectionRequest]] = None
         # The recent the current connection was started from. Unlike the
         # pending intent, it is kept once saved, until the user disconnects.
-        self._active: Optional[RecentConnection] = None
+        self._active: Optional[ConnectionRequest] = None
 
     @property
-    def active(self) -> Optional[RecentConnection]:
+    def active(self) -> Optional[ConnectionRequest]:
         """The recent the current connection was started from, or None if
         it wasn't started from a place that is recorded (tray, autoconnect...)."""
         return self._active
 
-    def capture(self, server_id: str, recent: Optional[RecentConnection]):
+    def capture(self, server_id: str, recent: Optional[ConnectionRequest]):
         """Replaces the pending intent with the one for a new connection.
 
         :param server_id: ID of the server being connected to.

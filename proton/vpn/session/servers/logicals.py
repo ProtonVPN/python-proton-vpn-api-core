@@ -215,6 +215,12 @@ class ServerList:  # pylint: disable=R0902, R0904
                 f"The server with {name=} was not found"
             ) from error
 
+    def has_server(self, name: str) -> bool:
+        """Returns whether there is a server with the given name, enabled or not."""
+        if self._logicals_by_name is None:
+            raise RuntimeError("The server list was not indexed.")
+        return name.upper() in self._logicals_by_name
+
     @staticmethod
     def get_fastest_server(servers: Iterable[LogicalServer]) -> Optional[LogicalServer]:
         """

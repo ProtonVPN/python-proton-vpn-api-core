@@ -20,47 +20,79 @@ from unittest.mock import Mock
 
 import pytest
 
+from proton.vpn.core.connection_request import ConnectionRequest
 from proton.vpn.core.recents import (
-    CountryRecent, Recents, RecentsPersistence, STORED_RECENTS_LIMIT, recent_from_dict
+    Recents, RecentsPersistence, STORED_RECENTS_LIMIT, recent_for
 )
+from proton.vpn.session.servers import LogicalServer
 
 
-def _country(code: str) -> CountryRecent:
-    return CountryRecent(exit_country=code)
+def _country(code: str) -> ConnectionRequest:
+    return ConnectionRequest(country=code)
 
 
-def test_country_recent_serializes_to_dict_and_back():
-    recent = _country("DE")
+def _server(name: str) -> ConnectionRequest:
+    return ConnectionRequest(server_name=name)
 
-    data = recent.to_dict()
 
-    assert data == {
-        "type": "country",
-        "exit_country": "DE",
+def _logical(server_id: str, name: str, exit_country: str) -> LogicalServer:
+    return LogicalServer({
+        "ID": server_id, "Name": name, "Status": 1, "Servers": [{"Status": 1}],
+        "Score": 1.0, "Tier": 2, "ExitCountry": exit_country, "City": "Zurich",
+    })
+
+
+CH_12 = _logical("ch-12", "CH#12", "CH")
+
+
+def _countries(recents: Recents) -> list:
+    return [item.country for item in recents.items]
+
+
+def test_recents_are_written_with_fields_at_their_default_left_out():
+    recents = Recents((_country("DE"), _server("CH#12")))
+
+    assert recents.to_dict() == {
+        "recents": [
+            {"country": "DE"},
+            {"server_name": "CH#12"},
+        ],
     }
-    assert recent_from_dict(data) == recent
 
 
-def test_recents_serialize_to_versioned_dict_and_back():
-    recents = Recents((_country("DE"), _country("FR")))
+def test_recents_are_read_back_as_written():
+    recents = Recents((_country("DE"), _server("CH#12")))
 
-    data = recents.to_dict()
-
-    assert data["version"] == 1
-    assert [item["exit_country"] for item in data["recents"]] == ["DE", "FR"]
-    assert Recents.from_dict(data) == recents
+    assert Recents.from_dict(recents.to_dict()) == recents
 
 
 def test_recents_add_puts_the_new_recent_on_top():
     recents = Recents().add(_country("DE")).add(_country("FR"))
 
-    assert [item.exit_country for item in recents.items] == ["FR", "DE"]
+    assert _countries(recents) == ["FR", "DE"]
 
 
 def test_recents_add_moves_an_existing_recent_to_the_top_without_duplicating_it():
     recents = Recents().add(_country("DE")).add(_country("FR")).add(_country("DE"))
 
-    assert [item.exit_country for item in recents.items] == ["DE", "FR"]
+    assert _countries(recents) == ["DE", "FR"]
+
+
+def test_recents_add_moves_an_existing_server_to_the_top_without_duplicating_it():
+    recents = Recents().add(_server("CH#12")).add(_country("DE"))
+
+    recents = recents.add(_server("CH#12"))
+
+    assert recents.items == (_server("CH#12"), _country("DE"))
+
+
+def test_recents_add_keeps_a_server_and_its_country_and_other_servers_in_it_apart():
+    recents = Recents().add(_country("CH")).add(_server("CH#12")).add(
+        _server("CH#30"))
+
+    assert recents.items == (
+        _server("CH#30"), _server("CH#12"), _country("CH")
+    )
 
 
 def test_recents_add_drops_the_oldest_recent_beyond_the_limit():
@@ -70,7 +102,7 @@ def test_recents_add_drops_the_oldest_recent_beyond_the_limit():
         recents = recents.add(_country(code))
 
     assert len(recents.items) == STORED_RECENTS_LIMIT
-    assert [item.exit_country for item in recents.items] == list(reversed(codes))[:STORED_RECENTS_LIMIT]
+    assert _countries(recents) == list(reversed(codes))[:STORED_RECENTS_LIMIT]
 
 
 def test_recents_add_does_not_modify_the_original_instance():
@@ -78,15 +110,15 @@ def test_recents_add_does_not_modify_the_original_instance():
 
     original.add(_country("FR"))
 
-    assert [item.exit_country for item in original.items] == ["DE"]
+    assert _countries(original) == ["DE"]
 
 
 @pytest.mark.parametrize("data", [
     None,
     "not a dict",
     {},
-    {"version": 2, "recents": [{"type": "country", "exit_country": "DE"}]},
-    {"version": 1, "recents": "not a list"},
+    {"version": 1, "recents": [{"type": "country", "exit_country": "DE"}]},
+    {"recents": "not a list"},
 ])
 def test_recents_from_invalid_data_are_empty(data):
     assert Recents.from_dict(data) == Recents()
@@ -94,37 +126,43 @@ def test_recents_from_invalid_data_are_empty(data):
 
 @pytest.mark.parametrize("item", [
     "not a dict",
-    {"type": "unknown", "exit_country": "DE"},
-    {"type": [], "exit_country": "DE"},
-    {"type": {}, "exit_country": "DE"},
-    {"exit_country": "DE"},
-    {"type": "country"},
-    {"type": "country", "exit_country": None},
-    {"type": "country", "exit_country": 123},
-    {"type": "country", "exit_country": ["DE"]},
-    {"type": "country", "exit_country": ""},
+    {"country": "DE", "state": "Bavaria"},  # a field this version doesn't know
+    {"type": "country", "exit_country": "DE"},
+    {"server_name": "CH#12", "server_id": "ch-12"},  # written by earlier developer builds
+    {},
+    {"server_name": "CH#12", "country": "CH"},
+    {"country": None},
+    {"country": ""},
+    {"country": 123},
+    {"country": ["DE"]},
+    {"server_name": ""},
 ])
 def test_recents_from_dict_skip_invalid_items_and_keep_valid_ones(item):
-    data = {
-        "version": 1,
-        "recents": [item, {"type": "country", "exit_country": "FR"}],
-    }
+    data = {"recents": [item, {"country": "FR"}]}
 
-    recents = Recents.from_dict(data)
-
-    assert recents.items == (_country("FR"),)
+    assert Recents.from_dict(data).items == (_country("FR"),)
 
 
-@pytest.mark.parametrize("exit_country", [None, 123, ["DE"], ""])
-def test_country_recent_rejects_an_invalid_exit_country(exit_country):
-    with pytest.raises(TypeError):
-        CountryRecent(exit_country=exit_country)
+def test_recent_for_a_server_is_saved_with_the_server_name():
+    assert recent_for(ConnectionRequest(server_name="ch#12"), CH_12) == _server("CH#12")
 
 
-def test_recent_from_dict_ignores_unknown_fields():
-    data = {"type": "country", "exit_country": "DE", "added_in_a_future_version": True}
+def test_recent_for_a_country_is_the_country():
+    assert recent_for(ConnectionRequest(country="CH"), CH_12) == _country("CH")
 
-    assert recent_from_dict(data) == _country("DE")
+
+def test_recent_for_a_country_is_saved_in_the_case_of_the_server_country():
+    # The server list's country rows pass lowercase codes.
+    assert recent_for(ConnectionRequest(country="ch"), CH_12) == _country("CH")
+
+
+def test_recent_for_the_fastest_server_is_its_country():
+    assert recent_for(ConnectionRequest(), CH_12) == _country("CH")
+
+
+@pytest.mark.parametrize("recent", [_country("CH"), _server("CH#12")])
+def test_recent_for_its_own_request_is_the_same_recent(recent):
+    assert recent_for(recent, CH_12) == recent
 
 
 def test_recents_persistence_get_returns_empty_recents_when_nothing_is_stored():
@@ -155,7 +193,7 @@ def test_recents_persistence_add_saves_recents_to_disk_and_returns_them():
 
     recents = rp.add(_country("FR"))
 
-    assert [item.exit_country for item in recents.items] == ["FR", "DE"]
+    assert _countries(recents) == ["FR", "DE"]
     cache_handler_mock.save.assert_called_once_with(recents.to_dict())
     assert rp.get() == recents
 

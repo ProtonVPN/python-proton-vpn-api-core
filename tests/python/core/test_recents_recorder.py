@@ -21,11 +21,12 @@ from unittest.mock import Mock
 import pytest
 
 from proton.vpn.connection.states import Connected, Connecting, Disconnected, Error, StateContext
-from proton.vpn.core.recents import CountryRecent, Recents, RecentsPersistence
+from proton.vpn.core.connection_request import ConnectionRequest
+from proton.vpn.core.recents import Recents, RecentsPersistence
 from proton.vpn.core.recents_recorder import RecentsRecorder
 
-DE = CountryRecent(exit_country="DE")
-FR = CountryRecent(exit_country="FR")
+DE = ConnectionRequest(country="DE")
+FR = ConnectionRequest(country="FR")
 
 
 def _persistence():

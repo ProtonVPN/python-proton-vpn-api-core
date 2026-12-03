@@ -147,6 +147,17 @@ def test_set_location_translations_applies_to_every_logical(api_response: str):
     assert other.location == other.city
 
 
+def test_server_list_has_server_finds_servers_by_name_enabled_or_not(api_response: str):
+    server_list = ServerList(
+        user_tier=2,
+        logicals=[LogicalServer(ls) for ls in api_response["LogicalServers"]]
+    )
+
+    assert server_list.has_server("JP#1")  # Not enabled.
+    assert server_list.has_server("jp#1")
+    assert not server_list.has_server("XX#1")
+
+
 def test_server_list_get_fastest(api_response: str):
     server_list = ServerList(
         user_tier=2,

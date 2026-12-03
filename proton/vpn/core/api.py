@@ -33,9 +33,8 @@ from proton.vpn.core.refresher.telemetry_publisher import (
     TELEMETRY_QUEUE_CAP, TelemetryPublisher,
 )
 from proton.vpn.core.refresher.vpn_data_refresher import VPNDataRefresher
-from proton.vpn.core.recents import (
-    CountryRecent, RecentConnection, Recents, RecentsPersistence,
-)
+from proton.vpn.core.connection_request import ConnectionRequest
+from proton.vpn.core.recents import Recents, RecentsPersistence, recent_for
 from proton.vpn.core.recents_recorder import RecentsRecorder
 from proton.vpn.core.settings import Settings, SettingsPersistence
 from proton.vpn.core.session_holder import SessionHolder, ClientTypeMetadata
@@ -207,9 +206,18 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         self._telemetry_events.enable(settings.telemetry)
 
     async def load_recents(self) -> Recents:
-        """Returns the user's recent connections, most recent first."""
+        """Returns the user's recent connections, most recent first.
+
+        Servers missing from the server list are left out.
+        """
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._recents_persistence.get)
+        recents = await loop.run_in_executor(None, self._recents_persistence.get)
+        server_list = self.server_list
+        return Recents(tuple(
+            recent for recent in recents.items
+            if not recent.server_name
+            or server_list.has_server(recent.server_name)
+        ))
 
     @property
     def recents_enabled(self) -> bool:
@@ -220,10 +228,24 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         return bool(self.feature_flags.get(FREE_RESCOPE_FLAG)) and tier not in (None, TierEnum.FREE)
 
     @property
-    def active_recent(self) -> Optional[RecentConnection]:
+    def active_recent(self) -> Optional[ConnectionRequest]:
         """The recent the current connection was started from, or None if it
         wasn't recorded (tray, autoconnect...) or the user disconnected."""
         return self._recents_recorder.active
+
+    async def connect(
+        self, request: ConnectionRequest, record_recent: bool = False
+    ) -> LogicalServer:
+        """Connects to the server the request resolves to, and returns it.
+
+        :param record_recent: Whether to save the request as a recent
+            connection once the connection succeeds. Ignored unless
+            `recents_enabled`.
+        :raises ServerNotFoundError: if no server matches the request.
+        """
+        server = request.resolve(self.server_list)
+        await self._connect(server, recent_for(request, server) if record_recent else None)
+        return server
 
     async def connect_to_country(self, country_code: str, record_recent: bool = False):
         """Connects to the fastest available server in the country.
@@ -234,8 +256,7 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
             `recents_enabled`.
         :raises ServerNotFoundError: if no server is available in the country.
         """
-        server = self.server_list.get_fastest_in_country(country_code)
-        await self._connect(server, CountryRecent(server.exit_country) if record_recent else None)
+        await self.connect(ConnectionRequest(country=country_code), record_recent=record_recent)
 
     async def connect_to_fastest_server(self, record_recent: bool = False):
         """Connects to the fastest available server.
@@ -245,17 +266,16 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
             `recents_enabled`.
         :raises ServerNotFoundError: if no server is available.
         """
-        server = self.server_list.get_fastest()
-        await self._connect(server, CountryRecent(server.exit_country) if record_recent else None)
+        await self.connect(ConnectionRequest(), record_recent=record_recent)
 
     async def connect_to_server(self, server_name: str):
         """Connects to the server with the given name.
 
         :raises ServerNotFoundError: if there is no server with that name.
         """
-        await self._connect(self.server_list.get_by_name(server_name), None)
+        await self.connect(ConnectionRequest(server_name=server_name))
 
-    async def _connect(self, server: LogicalServer, recent: Optional[RecentConnection]):
+    async def _connect(self, server: LogicalServer, recent: Optional[ConnectionRequest]):
         if self.recents_enabled:
             # Every connection replaces the pending intent, so that one which
             # shouldn't be recorded never commits an earlier one.
