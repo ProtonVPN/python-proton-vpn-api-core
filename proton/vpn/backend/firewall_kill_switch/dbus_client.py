@@ -74,7 +74,7 @@ class KillSwitchDBusClient:
             await asyncio.wait_for(_introspect(), timeout=timeout)
             return True
 
-        # In a thread because this is called from _validate, which is sync but
+        # In a thread because this is called from validate, which is sync but
         # reachable from async code, and asyncio.run() raises inside a running
         # loop. A worker thread has no loop of its own, so it always works.
         with ThreadPoolExecutor(max_workers=1) as pool:

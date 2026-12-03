@@ -23,8 +23,6 @@ import pytest
 from proton.vpn.backend.firewall_kill_switch import FirewallKillSwitch
 from proton.vpn.backend.firewall_kill_switch.fwks import FEATURE_FLAG
 
-SUPPORTED_PARAMS = {"protocol": "wireguard"}
-
 
 @pytest.fixture
 def vpn_server():
@@ -118,23 +116,23 @@ async def test_disable_leaves_ipv6_leak_protection_alone():
     assert call.disable_ipv6_leak_protection() not in dbus_client.method_calls
 
 
-@pytest.mark.parametrize(
-    "validate_params",
-    [None, {}, {"protocol": None}, {"protocol": "openvpn"}]
-)
-def test_validate_rejects_unsupported_protocols(validate_params, monkeypatch):
-    monkeypatch.setenv(FEATURE_FLAG, "1")
-
-    assert FirewallKillSwitch._validate(
-        validate_params, dbus_client=fake_client(True)
-    ) is False
+@pytest.mark.parametrize("protocol, expected", [
+    (None, False),
+    ("openvpn-udp", False),
+    ("openvpn-tcp", False),
+    ("wireguard", True),
+    ("protun-udp", True),
+    ("protun-tcp", True),
+])
+def test_supports_vpn_protocol_only_wireguard_and_protun(protocol, expected):
+    assert FirewallKillSwitch.supports_vpn_protocol(protocol) is expected
 
 
 def test_validate_rejects_when_the_feature_flag_is_not_set(monkeypatch):
     monkeypatch.delenv(FEATURE_FLAG, raising=False)
 
-    assert FirewallKillSwitch._validate(
-        SUPPORTED_PARAMS, dbus_client=fake_client(True)
+    assert FirewallKillSwitch.validate(
+        dbus_client=fake_client(True)
     ) is False
 
 
@@ -144,7 +142,7 @@ def test_validate_does_not_probe_the_bus_when_the_flag_is_not_set(monkeypatch):
     monkeypatch.delenv(FEATURE_FLAG, raising=False)
 
     class RecordingDBusClient:
-        """Records whether _validate got as far as probing the bus."""
+        """Records whether validate got as far as probing the bus."""
 
         called = False
 
@@ -153,8 +151,8 @@ def test_validate_does_not_probe_the_bus_when_the_flag_is_not_set(monkeypatch):
             cls.called = True
             return True
 
-    FirewallKillSwitch._validate(
-        SUPPORTED_PARAMS, dbus_client=RecordingDBusClient
+    FirewallKillSwitch.validate(
+        dbus_client=RecordingDBusClient
     )
 
     assert not RecordingDBusClient.called
@@ -163,17 +161,12 @@ def test_validate_does_not_probe_the_bus_when_the_flag_is_not_set(monkeypatch):
 def test_validate_rejects_when_the_service_does_not_answer(monkeypatch):
     monkeypatch.setenv(FEATURE_FLAG, "1")
 
-    assert FirewallKillSwitch._validate(
-        SUPPORTED_PARAMS, dbus_client=fake_client(False)
+    assert FirewallKillSwitch.validate(
+        dbus_client=fake_client(False)
     ) is False
 
 
-@pytest.mark.parametrize("protocol", ["wireguard", "protun-udp", "protun-tcp"])
-def test_validate_accepts_when_flag_is_set_and_service_answers(
-        protocol, monkeypatch
-):
+def test_validate_accepts_when_flag_is_set_and_service_answers(monkeypatch):
     monkeypatch.setenv(FEATURE_FLAG, "1")
 
-    assert FirewallKillSwitch._validate(
-        {"protocol": protocol}, dbus_client=fake_client(True)
-    ) is True
+    assert FirewallKillSwitch.validate(dbus_client=fake_client(True)) is True

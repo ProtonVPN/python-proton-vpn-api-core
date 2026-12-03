@@ -186,3 +186,51 @@ def test_has_any_valid_returns_true_when_at_least_one_valid_entry_matches_interf
     registry.register(_HighPriorityEntry)
 
     assert registry.has_any_valid(_Interface) is True
+
+
+def test_register_refuses_a_different_entry_under_a_taken_key():
+    class _Clash(_LowPriorityEntry):  # pylint: disable=R0903
+        pass
+
+    registry = Registry()
+    registry.register(_LowPriorityEntry)
+
+    with pytest.raises(ValueError):
+        registry.register(_Clash)
+
+    assert registry.get("low") is _LowPriorityEntry
+
+
+def test_register_accepts_the_same_entry_twice():
+    registry = Registry()
+    registry.register(_LowPriorityEntry)
+    registry.register(_LowPriorityEntry)
+
+    assert registry.get("low") is _LowPriorityEntry
+
+
+def test_iter_validates_lazily_in_priority_order():
+    first, second = Mock(return_value=True), Mock(return_value=True)
+
+    class _First(_HighPriorityEntry):  # pylint: disable=R0903
+        validate = first
+
+    class _Second(_LowPriorityEntry):  # pylint: disable=R0903
+        validate = second
+
+    registry = Registry()
+    registry.register(_Second)
+    registry.register(_First)
+
+    assert next(registry.iter(_Interface)) is _First
+    second.assert_not_called()
+
+
+def test_iter_all_includes_invalid_entries_ordered_by_priority():
+    registry = Registry()
+    registry.register(_LowPriorityEntry)
+    registry.register(_InvalidEntry)
+    registry.register(_NoPriorityEntry)
+    registry.register(_UnrelatedEntry)
+
+    assert list(registry.iter_all(_Interface)) == [_InvalidEntry, _LowPriorityEntry]

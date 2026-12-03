@@ -36,16 +36,6 @@ logger = logging.getLogger(__name__)
 FEATURE_FLAG = "PROTON_VPN_FEATURE_FLAG_FirewallKillSwitch"
 
 
-def supported(protocol):
-    """
-    This checks if a given protocol is supported by this killswitch, it returns
-    True if it's supported, False if not.
-    """
-
-    return (protocol is not None) and \
-           (protocol == "wireguard" or protocol.startswith("protun-"))
-
-
 class FirewallKillSwitch(KillSwitch):
     """
     Kill Switch implementation using nftables.
@@ -103,25 +93,37 @@ class FirewallKillSwitch(KillSwitch):
         """
         await self._dbus_client.disable_ipv6_leak_protection()
 
-    @staticmethod
-    def _get_priority() -> int:
-        # Above the NetworkManager implementations (100 and 101) so this one is
-        # picked when it is usable. _validate keeps it behind the feature flag.
-        # An installation without the flag or firewall kill switch service
-        # still falls back to them.
-        return 200
+    @classmethod
+    def get_key(cls) -> str:
+        """Key this back-end is registered under."""
+        return "killswitch-firewall"
+
+    @classmethod
+    def get_priority(cls) -> int:
+        """Priority of this back-end. Lower values indicate higher priority."""
+        # Ahead of the NetworkManager implementations (200 and 300) so this one
+        # is picked when it is usable. validate keeps it behind the feature
+        # flag. An installation without the flag or firewall kill switch
+        # service still falls back to them. Gaps of 100 leave room for new
+        # back-ends in between.
+        return 100
+
+    @classmethod
+    def supports_vpn_protocol(cls, protocol: str) -> bool:
+        """WireGuard and ProTun only."""
+        return protocol is not None and (
+            protocol == "wireguard" or protocol.startswith("protun-")
+        )
 
     # dbus_client defaults to the real client rather than being looked up, so a
-    # substitute can be passed in. The loader only ever passes validate_params.
-    @staticmethod
-    def _validate(
-            validate_params: dict = None,
+    # substitute can be passed in. The registry calls it without arguments.
+    @classmethod
+    def validate(
+            cls,
             *,
             dbus_client: Type[KillSwitchDBusClient] = KillSwitchDBusClient
-    ):
-        if not validate_params or not supported(validate_params.get("protocol")):
-            return False
-
+    ) -> bool:
+        """Valid behind the feature flag, when the service answers on the system bus."""
         if not os.environ.get(FEATURE_FLAG):
             return False
 

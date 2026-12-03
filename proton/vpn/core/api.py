@@ -28,6 +28,8 @@ from typing import Optional
 from proton.vpn import logging
 from proton.vpn.core.vpnconnector import VPNConnector
 from proton.vpn.core.registry import Registry
+from proton.vpn.connection.backends import register_vpn_connection_backends
+from proton.vpn.killswitch.backends import register_kill_switch_backends
 from proton.vpn.core.refresher.scheduler import Scheduler
 from proton.vpn.core.refresher.telemetry_publisher import (
     TELEMETRY_QUEUE_CAP, TelemetryPublisher,
@@ -115,18 +117,17 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
     def create_registry() -> Registry:
         """
         Creates and returns a VPN registry with the supported VPN
-        protocols registered.
+        protocols and kill switch back-ends registered.
         """
         registry = Registry()
 
         # We stopped using proton.Loader in favor of a simpler approach to load connection
-        # protocol back-ends. For now we don't need dynamic plugin discovery, that's why
-        # we load them explicitly. The day we need dynamic plugin discovery we'll modify
-        # the registry to support it.
+        # protocol and kill switch back-ends. For now we don't need dynamic plugin discovery,
+        # that's why we load them explicitly. The day we need dynamic plugin discovery we'll
+        # modify the registry to support it.
 
-        registry.register_from_module('proton.vpn.backend.networkmanager.protocol.openvpn')
-        registry.register_from_module('proton.vpn.backend.networkmanager.protocol.wireguard')
-        registry.register_from_module('proton.vpn.backend.networkmanager.protocol.protun')
+        register_vpn_connection_backends(registry)
+        register_kill_switch_backends(registry)
 
         return registry
 

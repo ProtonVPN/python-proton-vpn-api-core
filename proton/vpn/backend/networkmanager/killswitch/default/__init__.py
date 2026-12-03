@@ -21,4 +21,10 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
 from proton.vpn.backend.networkmanager.killswitch.default.nmkillswitch import NMKillSwitch
 
-__all__ = ["NMKillSwitch"]
+
+def register(registry):
+    """Registers the default NetworkManager kill switch implementation in the given registry."""
+    registry.register(NMKillSwitch)
+
+
+__all__ = ["NMKillSwitch", "register"]

@@ -39,11 +39,17 @@ class KillSwitchImpl(KillSwitch):
     async def disable_ipv6_leak_protection(self):
         pass
 
-    async def _validate(self):
-        pass
+    @classmethod
+    def get_key(cls):
+        return "impl"
 
-    async def _get_priority(self):
+    @classmethod
+    def get_priority(cls):
         return 1
+
+    @classmethod
+    def validate(cls):
+        return True
 
 
 def test_subclass_instantiation_with_required_method_implementations():

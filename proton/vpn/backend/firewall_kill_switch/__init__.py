@@ -18,4 +18,10 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
 from proton.vpn.backend.firewall_kill_switch.fwks import FirewallKillSwitch
 
-__all__ = ["FirewallKillSwitch"]
+
+def register(registry):
+    """Registers the firewall kill switch implementation in the given registry."""
+    registry.register(FirewallKillSwitch)
+
+
+__all__ = ["FirewallKillSwitch", "register"]

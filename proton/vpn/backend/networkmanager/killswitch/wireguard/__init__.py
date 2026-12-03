@@ -22,4 +22,10 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 from proton.vpn.backend.networkmanager.killswitch.wireguard.wgkillswitch \
     import WGKillSwitch
 
-__all__ = ["WGKillSwitch"]
+
+def register(registry):
+    """Registers the WireGuard NetworkManager kill switch implementation in the given registry."""
+    registry.register(WGKillSwitch)
+
+
+__all__ = ["WGKillSwitch", "register"]

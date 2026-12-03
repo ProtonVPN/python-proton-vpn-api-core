@@ -34,6 +34,7 @@ from proton.vpn.core.session_holder import SessionHolder
 from proton.vpn.core.settings import SettingsPersistence
 from proton.vpn.core.settings.split_tunneling import SplitTunneling as SplitTunnelingSetting
 from proton.vpn.killswitch.interface import KillSwitch
+from proton.vpn.killswitch.backends import get_kill_switch_backend
 
 from proton.vpn import logging
 from proton.vpn.connection import (
@@ -398,11 +399,12 @@ class VPNConnector:  # pylint: disable=too-many-instance-attributes
 
         # Sets the settings to be applied when establishing the next connection.
         settings = await self.get_settings()
-        # FIXME: this adds a big delay before creating the connection  # pylint: disable=fixme
-        self._set_ks_setting(KillSwitchSetting(settings.killswitch), settings.protocol)
-        self._set_split_tunneling_setting(settings.features.split_tunneling)
-
         protocol = protocol or settings.protocol
+
+        # The kill switch back-end depends on the protocol, so it has to be
+        # picked for the one this connection uses, not the one in the settings.
+        self._set_ks_setting(KillSwitchSetting(settings.killswitch), protocol)
+        self._set_split_tunneling_setting(settings.features.split_tunneling)
 
         protocol_type = self._registry.get(protocol)
 
@@ -581,7 +583,9 @@ class VPNConnector:  # pylint: disable=too-many-instance-attributes
         we only do this when we are in `Disconnected` state, to ensure
         that the environment is clean and we don't leave any residuals on a users machine.
         """
-        StateContext.kill_switch = self._kill_switch or KillSwitch.get(protocol=protocol)()
+        StateContext.kill_switch = (
+            self._kill_switch or get_kill_switch_backend(self._registry, protocol)()
+        )
 
     def _set_split_tunneling_setting(self, st_setting: SplitTunnelingSetting):
 

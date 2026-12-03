@@ -89,12 +89,21 @@ class NMKillSwitch(KillSwitch):
         """Disables IPv6 kill switch."""
         await self._ks_handler.remove_ipv6_leak_protection()
 
-    @staticmethod
-    def _get_priority() -> int:
-        return 100
+    @classmethod
+    def get_key(cls) -> str:
+        """Key this back-end is registered under."""
+        return "killswitch-nm-default"
 
-    @staticmethod
-    def _validate():
+    @classmethod
+    def get_priority(cls) -> int:
+        """Priority of this back-end. Lower values indicate higher priority."""
+        # Last, behind the firewall (100) and WireGuard NetworkManager (200)
+        # kill switches: the fallback when no other back-end is valid.
+        return 300
+
+    @classmethod
+    def validate(cls) -> bool:
+        """Valid as long as NetworkManager is reachable."""
         try:
             KillSwitchConnectionHandler().is_network_manager_running  # noqa pylint: disable=expression-not-assigned disable=line-too-long # nosemgrep: python.lang.maintainability.is-function-without-parentheses.is-function-without-parentheses
         except (ModuleNotFoundError, ImportError):
@@ -104,6 +113,13 @@ class NMKillSwitch(KillSwitch):
         # libnetplan0 is the first version that is present in Ubuntu 22.04. In Ubuntu 24.04
         # the package name changes to libnetplan1, and it's not compatible with this kill
         # switch implementation when IPv6 is disabled via the ipv6.disabled kernel option.
+        # FIXME: this adds a delay before creating the connection.  # pylint: disable=fixme
+        # `apt show` takes 0.2-1 s on Ubuntu, depending on the configured apt sources
+        # (measured on a fresh 26.04 VM and on a dev machine), and blocks the event loop.
+        # It runs on every kill switch selection (before each connection and after each
+        # disconnection), only to log a warning. `dpkg-query -W -f='${Version}' libnetplan1`
+        # takes 10-30 ms (and reports the installed version, not the candidate), and the
+        # check could run once per process.
         try:
             result = subprocess.run(
                 ["/usr/bin/apt", "show", "libnetplan1"],

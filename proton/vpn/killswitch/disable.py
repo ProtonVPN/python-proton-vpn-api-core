@@ -30,8 +30,8 @@ import asyncio
 import sys
 from typing import Optional, Sequence
 
-from proton.loader import Loader
-
+from proton.vpn.core.registry import Registry
+from proton.vpn.killswitch.backends import register_kill_switch_backends
 from proton.vpn.killswitch.interface import KillSwitch
 
 
@@ -40,7 +40,11 @@ async def disable_all(backends: Optional[Sequence[KillSwitch]] = None) -> int:
     Disables every backend, returning how many of the calls failed.
     """
     if backends is None:
-        backends = [component.cls() for component in Loader.get_all("killswitch")]
+        # Every back-end, valid or not: one that's unusable now may still
+        # have left rules behind.
+        registry = Registry()
+        register_kill_switch_backends(registry)
+        backends = [backend() for backend in registry.iter_all(KillSwitch)]
 
     failures = 0
 

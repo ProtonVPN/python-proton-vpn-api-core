@@ -37,16 +37,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def supported(protocol):
-    """
-    This checks if a given protocol is supported by this killswitch, it returns
-    True if it's supported, False if not.
-    """
-
-    return (protocol is not None) and \
-           (protocol == "wireguard" or protocol.startswith("protun-"))
-
-
 class WGKillSwitch(KillSwitch):
     """
     Kill Switch implementation using NetworkManager.
@@ -97,17 +87,28 @@ class WGKillSwitch(KillSwitch):
         """Disables IPv6 kill switch."""
         await self._ks_handler.remove_ipv6_leak_protection()
 
-    @staticmethod
-    def _get_priority() -> int:
-        # The priority value is higher than the previous KS implementation (100)
-        # so that this implementation takes precedence if both are installed.
-        return 101
+    @classmethod
+    def get_key(cls) -> str:
+        """Key this back-end is registered under."""
+        return "killswitch-nm-wireguard"
 
-    @staticmethod
-    def _validate(validate_params: dict = None):
-        if not validate_params or not supported(validate_params.get("protocol")):
-            return False
+    @classmethod
+    def get_priority(cls) -> int:
+        """Priority of this back-end. Lower values indicate higher priority."""
+        # Behind the firewall kill switch (100), and ahead of the default
+        # NetworkManager kill switch (300) for the protocols it supports.
+        return 200
 
+    @classmethod
+    def supports_vpn_protocol(cls, protocol: str) -> bool:
+        """WireGuard and ProTun only."""
+        return protocol is not None and (
+            protocol == "wireguard" or protocol.startswith("protun-")
+        )
+
+    @classmethod
+    def validate(cls) -> bool:
+        """Valid as long as NetworkManager is reachable."""
         try:
             KillSwitchConnectionHandler().is_network_manager_running  # noqa pylint: disable=expression-not-assigned disable=line-too-long # nosemgrep: python.lang.maintainability.is-function-without-parentheses.is-function-without-parentheses
         except (ModuleNotFoundError, ImportError):
@@ -117,6 +118,13 @@ class WGKillSwitch(KillSwitch):
         # libnetplan0 is the first version that is present in Ubuntu 22.04. In Ubuntu 24.04
         # the package name changes to libnetplan1, and it's not compatible with this kill
         # switch implementation when IPv6 is disabled via the ipv6.disabled kernel option.
+        # FIXME: this adds a delay before creating the connection.  # pylint: disable=fixme
+        # `apt show` takes 0.2-1 s on Ubuntu, depending on the configured apt sources
+        # (measured on a fresh 26.04 VM and on a dev machine), and blocks the event loop.
+        # It runs on every kill switch selection (before each connection and after each
+        # disconnection), only to log a warning. `dpkg-query -W -f='${Version}' libnetplan1`
+        # takes 10-30 ms (and reports the installed version, not the candidate), and the
+        # check could run once per process.
         try:
             result = subprocess.run(
                 ["/usr/bin/apt", "show", "libnetplan1"],

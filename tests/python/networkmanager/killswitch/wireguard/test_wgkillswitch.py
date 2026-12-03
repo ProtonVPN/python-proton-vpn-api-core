@@ -101,12 +101,16 @@ def monkey_patch_connection_handler():
     KillSwitchConnectionHandler.is_network_manager_running = original
 
 
-@pytest.mark.parametrize("validate_params_dict, assert_bool", [
+@pytest.mark.parametrize("protocol, expected", [
     (None, False),
-    ({}, False),
-    ({"protocol": "openvpn"}, False),
-    ({"protocol": "wireguard"}, True)
+    ("openvpn-udp", False),
+    ("wireguard", True),
+    ("protun-udp", True),
 ])
+def test_supports_vpn_protocol_only_wireguard_and_protun(protocol, expected):
+    assert WGKillSwitch.supports_vpn_protocol(protocol) is expected
+
+
 @patch("proton.vpn.backend.networkmanager.killswitch.wireguard.wgkillswitch.subprocess")
-def test_backend_validate(mock_subprocess, validate_params_dict, assert_bool, monkey_patch_connection_handler):
-    assert WGKillSwitch._validate(validate_params_dict) == assert_bool
+def test_validate_when_network_manager_is_running(mock_subprocess, monkey_patch_connection_handler):
+    assert WGKillSwitch.validate() is True

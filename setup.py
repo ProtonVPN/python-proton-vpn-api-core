@@ -46,13 +46,6 @@ setup(
     distclass=BinaryDistribution,
     package_data={'proton.vpn': ['platform.abi3.so']},
     include_package_data=True,
-    entry_points={
-        "proton_loader_killswitch": [
-            "default = proton.vpn.backend.networkmanager.killswitch.default:NMKillSwitch",
-            "wireguard = proton.vpn.backend.networkmanager.killswitch.wireguard:WGKillSwitch",
-            "firewall = proton.vpn.backend.firewall_kill_switch:FirewallKillSwitch",
-        ]
-    },
     python_requires=">=3.9",
     license="GPLv3",
     platforms="Linux",

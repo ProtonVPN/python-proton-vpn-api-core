@@ -85,9 +85,22 @@ class Registry:
         self._registry = {}
 
     def register(self, entry_type: type[Entry]):
-        """Registers an implementation."""
+        """
+        Registers an implementation.
 
-        self._registry[entry_type.get_key()] = entry_type  # pylint: disable=W0212
+        Kill switch and connection protocol back-ends share one registry, so
+        a key already taken by a different implementation is refused rather
+        than silently replaced.
+        """
+        key = entry_type.get_key()
+        registered = self._registry.get(key)
+        if registered is not None and registered is not entry_type:
+            raise ValueError(
+                f"Can't register {entry_type.__name__} under {key!r}: "
+                f"already taken by {registered.__name__}"
+            )
+
+        self._registry[key] = entry_type
 
     def register_from_registrars(self, registrars):
         """Registers implementations by calling each registrar with this registry."""
@@ -107,7 +120,7 @@ class Registry:
         """
         Returns the implementation for the given key.
 
-        If there's no valid implementation for the given key, it returns None.
+        :raises RuntimeError: if there's no valid implementation for the given key.
         """
         if entry := self._registry.get(key, None):
             if entry.validate():
@@ -119,24 +132,26 @@ class Registry:
         """
         Returns an iterator over the available entries ordered by
         priority and filtered by validity.
-        """
-        def validate_and_priority(cls):
-            return (
-                issubclass(cls, interface)
-                and cls.validate()  # pylint: disable=W0212
-                and cls.get_priority() is not None  # pylint: disable=W0212
-            )
 
-        def priority(cls):
-            return cls.get_priority()  # pylint: disable=W0212
+        Entries are validated lazily, in priority order, as the iterator is
+        consumed: taking only the first one skips validating the rest.
+        """
+        return filter(lambda cls: cls.validate(), self.iter_all(interface))
+
+    def iter_all(self, interface: type) -> Iterator[type[Entry]]:
+        """
+        Returns an iterator over the entries implementing the given interface,
+        ordered by priority, without validating them.
+
+        Entries without a priority are left out.
+        """
+        def has_priority(cls):
+            return issubclass(cls, interface) and cls.get_priority() is not None
 
         return iter(
             sorted(
-                filter(
-                    validate_and_priority,
-                    self._registry.values(),
-                ),
-                key=priority
+                filter(has_priority, self._registry.values()),
+                key=lambda cls: cls.get_priority()
             )
         )
 
