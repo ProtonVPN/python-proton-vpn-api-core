@@ -54,7 +54,9 @@ logger = logging.getLogger(__name__)
 BINARY_SERVER_STATUS = "BinaryServerStatus"
 LOCALE_HEADER = "x-pm-locale"
 TIMEZONE_HEADER = "x-pm-timezone"
-HUMAN_VERIFICATION_TOKEN_HEADER = "x-pm-human-verification-token"
+HUMAN_VERIFICATION_TOKEN_HEADER = (
+    "x-pm-human-verification-token"  # nosec B105 # nosemgrep: gitlab.bandit.B105
+)
 HUMAN_VERIFICATION_TOKEN_TYPE_HEADER = f"{HUMAN_VERIFICATION_TOKEN_HEADER}-type"
 
 
