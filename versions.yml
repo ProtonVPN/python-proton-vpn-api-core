@@ -1,3 +1,18 @@
+version: 7.0.0
+time: 2026/12/07 11:27
+author: Elena Svilpe
+email: elena.svilpe@proton.ch
+description:
+- "fix: [VPNLINUX-2025] Clear the session when the app version is no longer supported or invalid (Pep Llaneras)"
+- "fix: [VPNLINUX-2035] Protun reports connected only after the local agent accepts (Luke Titley)"
+- "feat: [VPNLINUX-2019] Handle kill switch owned by another user: modal + pkexec disable (Pep Llaneras)"
+- "feat!: [VPNLINUX-349] Sign in with a human verification completed in a browser (Fedora Lepcheska)"
+- "fix: [VPNLINUX-1837] Reviewbot findings: bump devtools, use ? in test server (Axel Langenskiold)"
+- "feat: [VPNLINUX-1981] add server recents (Elena Švilpė)"
+- "fix: [VPNLINUX-349] silence bandit B105 false positive on human verification header name (Pep Llaneras)"
+- "refactor: [VPNLINUX-2013] Migrate kill switch backends from Loader to Registry (Pep Llaneras)"
+- "fix: [VPNLINUX-1981] do not return the server on connect method (Elena Svilpe)"
+---
 version: 6.3.0
 time: 2026/11/27 08:03
 author: Elena Švilpė
