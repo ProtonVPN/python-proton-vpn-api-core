@@ -114,12 +114,14 @@ def _assert_connected_to(connector_mock, server):
     (ConnectionRequest(), CH_FASTEST),
 ])
 @pytest.mark.asyncio
-async def test_connect_connects_to_the_server_the_request_resolves_to_and_returns_it(
+async def test_connect_connects_to_the_server_the_request_resolves_to(
     request_, server
 ):
     api, connector_mock, _ = await _api_with_connector()
 
-    assert await api.connect(request_) == server
+    # Returns nothing: the GUI bubbles up errors with GLib.idle_add(future.result),
+    # which keeps calling it while it returns a truthy value.
+    assert await api.connect(request_) is None
 
     _assert_connected_to(connector_mock, server)
 

@@ -234,10 +234,8 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         wasn't recorded (tray, autoconnect...) or the user disconnected."""
         return self._recents_recorder.active
 
-    async def connect(
-        self, request: ConnectionRequest, record_recent: bool = False
-    ) -> LogicalServer:
-        """Connects to the server the request resolves to, and returns it.
+    async def connect(self, request: ConnectionRequest, record_recent: bool = False):
+        """Connects to the server the request resolves to.
 
         :param record_recent: Whether to save the request as a recent
             connection once the connection succeeds. Ignored unless
@@ -246,7 +244,6 @@ class ProtonVPNAPI:  # pylint: disable=too-many-public-methods, too-many-instanc
         """
         server = request.resolve(self.server_list)
         await self._connect(server, recent_for(request, server) if record_recent else None)
-        return server
 
     async def connect_to_country(self, country_code: str, record_recent: bool = False):
         """Connects to the fastest available server in the country.
