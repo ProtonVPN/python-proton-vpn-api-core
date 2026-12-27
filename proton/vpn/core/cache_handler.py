@@ -23,6 +23,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 import json
 import os
 from pathlib import Path
+from typing import Optional
 from proton.vpn import logging
 
 
@@ -43,9 +44,9 @@ class CacheHandler:
         """True if the cache file exists and False otherwise."""
         return self._binary_cache.exists
 
-    def save(self, newdata: dict):
+    def save(self, newdata: dict, indent: Optional[int] = 4):
         """Save data to cache file."""
-        self._binary_cache.save(json.dumps(newdata, indent=4).encode("utf-8"))
+        self._binary_cache.save(json.dumps(newdata, indent=indent).encode("utf-8"))
 
     def load(self):
         """
