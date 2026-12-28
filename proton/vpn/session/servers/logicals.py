@@ -18,7 +18,6 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
 from __future__ import annotations
 
-import functools
 import itertools
 import random
 import time
@@ -246,10 +245,6 @@ class ServerList:  # pylint: disable=R0902, R0904
         )
 
     @staticmethod
-    def _compact_features(features: List[ServerFeatureEnum]) -> ServerFeatureEnum:
-        return functools.reduce(lambda f1, f2: f1 | f2, features, 0)
-
-    @staticmethod
     def get_servers_with_features(
             servers: Iterable[LogicalServer],
             request_features: ServerFeatureEnum = 0,
@@ -259,10 +254,13 @@ class ServerList:  # pylint: disable=R0902, R0904
         :returns: Generator producing servers matching/excluding specified features
         from the passed LogicalServer iterable
         """
+        # Operating on plain integers is much faster than on enum flags.
+        request_features = int(request_features)
+        exclude_features = int(exclude_features)
         return (
             s for s in servers
-            if (ServerList._compact_features(s.features) & exclude_features) == 0
-            and (ServerList._compact_features(s.features) & request_features) == request_features
+            if (s.features_bitmap & exclude_features) == 0
+            and (s.features_bitmap & request_features) == request_features
         )
 
     @staticmethod

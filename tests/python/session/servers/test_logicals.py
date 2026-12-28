@@ -236,6 +236,29 @@ def test_server_list_get_servers_with_features(
             and _compact_features(server.features) & features_requested == features_requested
 
 
+def test_server_list_get_servers_with_features_ignores_unknown_and_missing_features():
+    unknown_feature = 1 << 6
+    p2p, tor = ServerFeatureEnum.P2P, ServerFeatureEnum.TOR
+    servers = [
+        LogicalServer({"ID": "missing"}),
+        LogicalServer({"ID": "unknown", "Features": unknown_feature}),
+        LogicalServer({"ID": "p2p", "Features": int(p2p)}),
+        LogicalServer({"ID": "p2p+unknown", "Features": p2p | unknown_feature}),
+        LogicalServer({"ID": "p2p+tor", "Features": p2p | tor}),
+    ]
+
+    def filter_ids(requested, excluded):
+        return [s.id for s in ServerList.get_servers_with_features(servers, requested, excluded)]
+
+    assert filter_ids(0, 0) == ["missing", "unknown", "p2p", "p2p+unknown", "p2p+tor"]
+    assert filter_ids(p2p, 0) == ["p2p", "p2p+unknown", "p2p+tor"]
+    assert filter_ids(p2p, tor) == ["p2p", "p2p+unknown"]
+    assert filter_ids(0, p2p) == ["missing", "unknown"]
+    # Unknown features are ignored: they never exclude a server and can't be requested.
+    assert filter_ids(0, unknown_feature) == ["missing", "unknown", "p2p", "p2p+unknown", "p2p+tor"]
+    assert filter_ids(unknown_feature, 0) == []
+
+
 def test_server_list_get_country_servers(api_response: str):
     server_list = ServerList(
         user_tier=2,

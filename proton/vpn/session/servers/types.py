@@ -17,9 +17,10 @@ You should have received a copy of the GNU General Public License
 along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
 from __future__ import annotations
+import functools
 import random
 from enum import IntFlag
-from typing import List, Dict
+from typing import List, Dict, Tuple
 
 from proton.vpn.session.exceptions import ServerNotFoundError
 from proton.vpn.session.servers.country_codes import get_country_name_by_code
@@ -43,6 +44,14 @@ class ServerFeatureEnum(IntFlag):
     P2P = 1 << 2  # 4
     STREAMING = 1 << 3  # 8
     IPV6 = 1 << 4  # 16
+
+
+_KNOWN_FEATURES = sum(ServerFeatureEnum)
+
+
+@functools.lru_cache(maxsize=None)  # At most one entry per combination of known features.
+def _unpack_features_bitmap(bitmap: int) -> Tuple[ServerFeatureEnum, ...]:
+    return tuple(feature for feature in ServerFeatureEnum if bitmap & feature)
 
 
 class PhysicalServer:
@@ -223,16 +232,12 @@ class LogicalServer:  # pylint: disable=too-many-public-methods
     @property
     def features(self) -> List[ServerFeatureEnum]:
         """ List of features supported by this Logical."""
-        return self.__unpack_bitmap_features(self._data.get("Features", 0))
+        return list(_unpack_features_bitmap(self.features_bitmap))
 
-    def __unpack_bitmap_features(self, server_value):
-        server_features = [
-            feature_enum
-            for feature_enum
-            in ServerFeatureEnum
-            if (server_value & feature_enum) != 0
-        ]
-        return server_features
+    @property
+    def features_bitmap(self) -> int:
+        """Bitmap of features supported by this Logical, without the unknown ones."""
+        return self._data.get("Features", 0) & _KNOWN_FEATURES
 
     @property
     def location(self) -> str:
