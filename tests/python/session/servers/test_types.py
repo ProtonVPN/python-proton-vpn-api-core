@@ -17,7 +17,8 @@ You should have received a copy of the GNU General Public License
 along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 """
 from proton.vpn.session.exceptions import ServerNotFoundError
-from proton.vpn.session.servers.types import PhysicalServer, LogicalServer, ServerLoad
+from proton.vpn.session.servers.types import PhysicalServer, LogicalServer, \
+    ServerFeatureEnum, ServerLoad
 from proton.vpn.session.servers.country_codes import get_country_name_by_code
 from proton.vpn.session.location_names_fetcher import LocationTranslations
 
@@ -120,6 +121,14 @@ class TestLogicalServer:
         assert server.physical_servers[0].domain == PhysicalServer(MOCK_PHYSICAL).domain
         assert server.physical_servers[0].entry_ip == PhysicalServer(MOCK_PHYSICAL).entry_ip
         assert server.physical_servers[0].exit_ip == PhysicalServer(MOCK_PHYSICAL).exit_ip
+
+    def test_features_returns_a_new_list_each_time(self):
+        server = LogicalServer({"Features": ServerFeatureEnum.P2P | ServerFeatureEnum.IPV6})
+        expected_features = [ServerFeatureEnum.P2P, ServerFeatureEnum.IPV6]
+
+        assert server.features == expected_features
+        server.features.clear()
+        assert server.features == expected_features
 
     def test_location_is_english_when_no_translations_set(self):
         server = LogicalServer(MOCK_LOGICAL)
