@@ -19,9 +19,11 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 from enum import Enum
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING, Dict, Tuple, List
+import hashlib
 import re
 from proton.utils.environment import VPNExecutionEnvironment
 
+from proton.vpn import logging
 from proton.vpn.core.cache_handler import CacheHandler, BinaryCacheHandler
 from proton.vpn.session.exceptions import ServerListDecodeError
 from proton.vpn.session.servers.types import ServerLoad
@@ -32,6 +34,8 @@ from proton.vpn.platform.core import ServerStatus  # pylint: disable=E0401, E061
 
 if TYPE_CHECKING:
     from proton.vpn.session import VPNSession
+
+logger = logging.getLogger(__name__)
 
 NETZONE_HEADER = "X-PM-netzone"
 MODIFIED_SINCE_HEADER = "If-Modified-Since"
@@ -72,7 +76,9 @@ class MixinEndpointV1:  # pylint: disable=R0903
 
         server_loads = [ServerLoad(data) for data in response["LogicalServers"]]
         self._server_list.update(server_loads)
-        self._cache_file.save(self._server_list.to_dict())
+        self._save_loads()
+        # Otherwise, a location change would bring back the older loads in it.
+        self._binary_status_cache_file.remove()
 
         return self._server_list
 
@@ -171,7 +177,7 @@ class MixinEndpointV2:  # pylint: disable=R0903
             data = self._convert_load(logical.id, load)
             logical.update(ServerLoad(data))
 
-        self._cache_file.save(self._server_list.to_dict())
+        self._save_loads()
         return self._server_list
 
 
@@ -179,6 +185,7 @@ class ServerListFetcher(MixinEndpointV1, MixinEndpointV2):
     """Fetches the server list either from disk or from the REST API."""
 
     CACHE_PATH = Path(VPNExecutionEnvironment().path_cache) / "serverlist.json"
+    LOADS_CACHE_PATH = Path(VPNExecutionEnvironment().path_cache) / "serverloads.json"
     BINARY_STATUS_CACHE_PATH = Path(VPNExecutionEnvironment().path_cache) / "binary_status"
 
     """Fetches and caches the list of VPN servers from the REST API."""
@@ -187,18 +194,21 @@ class ServerListFetcher(MixinEndpointV1, MixinEndpointV2):
             session: "VPNSession",
             server_list: Optional[ServerList] = None,
             cache_file: Optional[CacheHandler] = None,
-            binary_status_cache_file: Optional[BinaryCacheHandler] = None
-    ):
+            binary_status_cache_file: Optional[BinaryCacheHandler] = None,
+            loads_cache_file: Optional[CacheHandler] = None
+    ):  # pylint: disable=too-many-arguments
         self._session = session
         self._server_list = server_list
         self._cache_file = cache_file or CacheHandler(self.CACHE_PATH)
         self._binary_status_cache_file = binary_status_cache_file or \
             BinaryCacheHandler(self.BINARY_STATUS_CACHE_PATH)
+        self._loads_cache_file = loads_cache_file or CacheHandler(self.LOADS_CACHE_PATH)
 
     def clear_cache(self):
         """Discards the cache, if existing."""
         self._server_list = None
         self._cache_file.remove()
+        self._loads_cache_file.remove()
         self._binary_status_cache_file.remove()
 
     async def _request_logicals(self,
@@ -273,11 +283,60 @@ class ServerListFetcher(MixinEndpointV1, MixinEndpointV2):
 
         response.update(entries_to_update)
 
+        # The loads in the server list are newer than the ones saved separately.
+        self._loads_cache_file.remove()
         self._cache_file.save(response)
 
         self._server_list = ServerList.from_dict(response)
 
         return self._server_list
+
+    def _save_loads(self):
+        """
+        Persists only the server loads, since rewriting the whole server list
+        each time they are refreshed is expensive (tens of megabytes).
+        """
+        servers = [server.to_dict() for server in self._server_list.logicals]
+        self._loads_cache_file.save({
+            PersistenceKeys.LOADS_SERVERS_HASH.value: hash_server_ids(servers),
+            PersistenceKeys.LOADS_EXPIRATION_TIME.value: self._server_list.loads_expiration_time,
+            PersistenceKeys.LOADS.value: [
+                [server.get("Load"), server.get("Score"), server.get("Status")]
+                for server in servers
+            ]
+        }, indent=None)
+
+    def _restore_loads(self, server_list: Dict):
+        """
+        Updates the server list loaded from the cache with the loads that were saved
+        after it. They are ignored if they are malformed or for different servers.
+        """
+        cache = self._loads_cache_file.load()
+        if not cache:
+            return
+
+        Keys = PersistenceKeys
+        try:
+            servers = server_list[Keys.LOGICALS.value]
+            if cache[Keys.LOADS_SERVERS_HASH.value] != hash_server_ids(servers) \
+                    or len(cache[Keys.LOADS.value]) != len(servers):
+                return
+
+            expiration_time = float(cache[Keys.LOADS_EXPIRATION_TIME.value])
+            loads = [
+                {"Load": int(load), "Score": float(score), "Status": int(status)}
+                for load, score, status in cache[Keys.LOADS.value]
+            ]
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                "Cached server loads are malformed",
+                category="cache", event="load", exc_info=True
+            )
+            return
+
+        for server, load in zip(servers, loads):
+            server.update(load)
+        server_list[Keys.LOADS_EXPIRATION_TIME.value] = expiration_time
 
     async def update_loads(self, endpoint_version: EndpointVersion) -> ServerList:
         """
@@ -307,6 +366,7 @@ class ServerListFetcher(MixinEndpointV1, MixinEndpointV2):
         if not cache:
             raise ServerListDecodeError("Cached server list was not found")
 
+        self._restore_loads(cache)
         self._server_list = ServerList.from_dict(cache)
         return self._server_list
 
@@ -347,6 +407,13 @@ class ServerListFetcher(MixinEndpointV1, MixinEndpointV2):
             self._session.vpn_account.location.IP
         )
         return truncated_ip_address
+
+
+def hash_server_ids(servers: List[Dict]) -> str:
+    """
+    Returns a hash that changes if servers are added, removed or reordered.
+    """
+    return hashlib.sha256("\n".join(str(server["ID"]) for server in servers).encode()).hexdigest()
 
 
 def truncate_ip_address(ip_address: str) -> str:

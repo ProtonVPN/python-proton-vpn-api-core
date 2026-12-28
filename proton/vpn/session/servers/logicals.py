@@ -40,6 +40,8 @@ class PersistenceKeys(Enum):
     """JSON Keys used to persist the ServerList to disk."""
     LOGICALS = "LogicalServers"  # pylint: disable=R0902
     EXPIRATION_TIME = "ExpirationTime"
+    LOADS = "Loads"
+    LOADS_SERVERS_HASH = "ServersHash"
     LOADS_EXPIRATION_TIME = "LoadsExpirationTime"
     LAST_MODIFIED_TIME = "LastModifiedTime"
     USER_TIER = "MaxTier"
